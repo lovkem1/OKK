@@ -628,10 +628,15 @@ object ConversationGroupingHook {
 
     fun getStorageInstance(): Any? = storageRef ?: storageSeen.lastOrNull()
 
-    /** 从宿主对象字段里直接找 storage 实例，不依赖构造/工厂 hook 时机 */
+    /**
+     * 从宿主对象字段里直接找 storage 实例，不依赖构造/工厂 hook 时机。
+     * 采用广度优先 + 深度限制，覆盖 adapter / DataManager / Presenter 等间接持有。
+     */
     private fun findStorageFrom(target: Any?): Any? {
         val clazz = storageClazz ?: return null
         if (target == null) return null
+
+        // 1) 先查直接字段（含父类），命中即返回
         var c: Class<*>? = target.javaClass
         while (c != null) {
             for (f in c.declaredFields) {
@@ -648,6 +653,43 @@ object ConversationGroupingHook {
             }
             c = c.superclass
         }
+
+        // 2) 构造/工厂 hook 在部分进程抓不到（实例在模块装载前就建好），
+        //    这里从宿主对象的一层间接字段里再找一次（如 adapter.mData / presenter.storage）。
+        //    只递归自定义类字段（跳过 framework / primitive），限制访问过的对象避免环。
+        val visited = java.util.Collections.newSetFromMap(
+            java.util.IdentityHashMap<Any, Boolean>()
+        )
+        visited.add(target)
+        val queue: java.util.ArrayDeque<Any> = java.util.ArrayDeque()
+        queue.add(target)
+        var scanned = 0
+        while (queue.isNotEmpty() && scanned < 120) {
+            val cur = queue.removeFirst()
+            var cc: Class<*>? = cur.javaClass
+            while (cc != null) {
+                for (f in cc.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                    val ft = f.type
+                    if (ft.isPrimitive || ft.name.startsWith("java.") || ft.name.startsWith("android.")) continue
+                    val v = runCatching {
+                        f.isAccessible = true
+                        f.get(cur)
+                    }.getOrNull() ?: continue
+
+                    if (clazz.isInstance(v)) {
+                        storageRef = v
+                        xlog("findStorageFrom deep ${cur.javaClass.simpleName}.${f.name}: $v")
+                        return v
+                    }
+                    if (v !is String && scanned < 120 && visited.add(v)) {
+                        queue.addLast(v)
+                        scanned++
+                    }
+                }
+                cc = cc.superclass
+            }
+        }
         return null
     }
 
@@ -656,7 +698,10 @@ object ConversationGroupingHook {
     private fun reloadConversations() {
         var s = storageRef ?: storageSeen.lastOrNull()
         if (s == null) {
-            s = findStorageFrom(mainUiRef) ?: findStorageFrom(listViewRef?.context)
+            s = findStorageFrom(mainUiRef)
+                ?: findStorageFrom(listViewRef?.context)
+                ?: findStorageFrom(listViewRef?.adapter)
+                ?: findStorageFrom(tabsViewRef?.context)
         }
         val m = notifyMethod
         if (s != null && m != null) {

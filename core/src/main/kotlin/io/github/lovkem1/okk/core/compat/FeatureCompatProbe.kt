@@ -59,6 +59,7 @@ object FeatureCompatProbe {
                 shouldShowDialog = needDialog
             )
             CompatReportStore.save(report)
+            DexKitCache.flush()
             initialScanDone = true
             xlog("probe done ${report.summaryLine()}")
             ModuleLog.i("适配检查完成 · ${report.summaryLine()}")
@@ -71,11 +72,11 @@ object FeatureCompatProbe {
 
         val cached = CompatReportStore.loadReport()
         if (cached != null) {
-            // 模拟进度走一遍（让 UI 进度条有显示）
+            // 复检直接复用缓存结果：逐项回调进度让 UI 刷新，不做人为阻塞。
+            // 旧实现每项 sleep(120ms)，36 项白等约 4.3 秒。
             probes.forEachIndexed { i, probe ->
                 val titleHint = FeatureProbeCatalog.titleOf(probe, i)
                 onProgress?.invoke(i + 1, total, titleHint)
-                try { Thread.sleep(120) } catch (_: InterruptedException) {}
             }
 
             val report = CompatReport(
@@ -86,6 +87,7 @@ object FeatureCompatProbe {
                 shouldShowDialog = needDialog
             )
             CompatReportStore.save(report)
+            DexKitCache.flush()
             xlog("re-scan done (cached) ${report.summaryLine()}")
             ModuleLog.i("适配复检完成（复用缓存） · ${report.summaryLine()}")
             return report
@@ -105,6 +107,7 @@ object FeatureCompatProbe {
             shouldShowDialog = needDialog
         )
         CompatReportStore.save(fallback)
+        DexKitCache.flush()
         return fallback
     }
 
@@ -131,10 +134,6 @@ object FeatureCompatProbe {
             )
             out += fixed
             onResult?.invoke(i + 1, fixed)
-            if (onProgress != null) {
-                // 逐个检测节奏：每个功能检测完成停顿片刻，转圈→打勾的视觉清晰可见
-                try { Thread.sleep(120) } catch (_: InterruptedException) {}
-            }
         }
         return out
     }

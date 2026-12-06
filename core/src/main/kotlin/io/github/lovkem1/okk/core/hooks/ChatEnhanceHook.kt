@@ -22,6 +22,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.lovkem1.okk.core.R
+import io.github.lovkem1.okk.core.utils.MessageSendState
 import io.github.lovkem1.okk.core.xposed.XC_MethodHook
 import io.github.lovkem1.okk.core.xposed.XposedBridge
 import io.github.lovkem1.okk.core.xposed.XposedHelpers
@@ -2435,13 +2436,8 @@ object ChatEnhanceHook {
         return fieldValue(target, fieldName)?.toString()
     }
 
-    private fun readIsSend(message: Any): Boolean {
-        val field = (fieldValue(message, "field_isSend") as? Number)?.toInt()
-        if (field != null) return field == 1
-        return (readInt(message, "isSend", "field_isSend")
-            ?: readInt(message, "E0", "field_isSend")
-            ?: 0) == 1
-    }
+    private fun readIsSend(message: Any): Boolean =
+        MessageSendState.isSelfWithShortName(message)
 
     private fun fieldValue(target: Any, name: String): Any? {
         return fieldByName(target.javaClass, name)?.let { field ->

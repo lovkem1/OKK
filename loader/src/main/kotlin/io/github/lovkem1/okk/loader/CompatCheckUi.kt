@@ -52,6 +52,8 @@ import kotlin.math.sin
  */
 object CompatCheckUi {
     private const val TAG = "OKK-CompatUi"
+    /** 探针卡死兜底：超时后按已有报告收尾，避免进度弹窗永久转圈、只能杀后台 */
+    private const val PROBE_TIMEOUT_MS = 45_000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val installed = AtomicBoolean(false)
     /** 本进程是否已完成一次交互式扫描（进程重启后复位，重装微信会新进程） */
@@ -61,6 +63,33 @@ object CompatCheckUi {
     private var lastActivityRef: WeakReference<Activity>? = null
     private var appContext: Context? = null
     private var classLoader: ClassLoader? = null
+    private var watchdog: Runnable? = null
+
+    private fun cancelWatchdog() {
+        watchdog?.let { mainHandler.removeCallbacks(it) }
+        watchdog = null
+    }
+
+    /** 主线程被 hook 回调长时间占住时，进度弹窗会一直不刷新。超时强制收尾并按上次结果落盘。 */
+    private fun armWatchdog(progress: ProgressSink, activity: Activity) {
+        cancelWatchdog()
+        val r = Runnable {
+            if (sessionDone.get() || !scanning.get()) return@Runnable
+            xlog("probe watchdog timeout ${PROBE_TIMEOUT_MS}ms, force finish")
+            progress.dismissSafe()
+            CompatReportStore.loadReport()?.let { CompatReportStore.markDialogShown(it.fingerprint) }
+            CompatReportStore.pendingInteractiveScan = false
+            CompatReportStore.pendingDialog = false
+            sessionDone.set(true)
+            scanning.set(false)
+            watchdog = null
+            runCatching {
+                Toast.makeText(activity, "适配检查超时，已按上次结果继续", Toast.LENGTH_LONG).show()
+            }
+        }
+        watchdog = r
+        mainHandler.postDelayed(r, PROBE_TIMEOUT_MS)
+    }
 
     fun install(appContext: Context, classLoader: ClassLoader) {
         // 允许同一进程重复 install 时刷新 pending（一般只装一次）
@@ -213,13 +242,18 @@ object CompatCheckUi {
             FeatureInstallGateway.installFeaturesOnce("after-interactive-probe")
             val merged = mergeRuntimeResult(report)
 
+            // 关键：落盘在探针线程同步完成，绝不依赖 mainHandler.post。
+            // 主线程在适配期被 hook 回调长时间占住时（现场日志 17s 断档），post 任务排不上队，
+            // 用户此时杀后台 → shown 标记与报告都没写盘 → 重进又被判为需要重新适配。
+            CompatReportStore.markDialogShown(merged.fingerprint)
+            CompatReportStore.save(merged)
+            CompatReportStore.pendingInteractiveScan = false
+            CompatReportStore.pendingDialog = false
+
             mainHandler.post {
+                cancelWatchdog()
                 progress.dismissSafe()
                 sessionDone.set(true)
-                CompatReportStore.pendingInteractiveScan = false
-                CompatReportStore.pendingDialog = false
-                CompatReportStore.markDialogShown(merged.fingerprint)
-                CompatReportStore.save(merged)
                 runCatching {
                     ResultDialog(activity, merged).show()
                 }.onFailure {
@@ -232,7 +266,8 @@ object CompatCheckUi {
                 scanning.set(false)
                 xlog("interactive done ${merged.summaryLine()}")
             }
-        }.start()
+        }.apply { isDaemon = true }.start()
+        armWatchdog(progress, activity)
     }
 
     fun recheckAndShow(activity: Activity, classLoader: ClassLoader, modulePath: String?) {
@@ -259,14 +294,15 @@ object CompatCheckUi {
                     mainHandler.post { progress.onResult(index, result) }
                 }
             )
-            // 手动重扫不重复 install（已装过）；仅更新报告
+            // 手动重扫不重复 install（已装过）；仅更新报告。落盘同样在探针线程完成。
             val merged = mergeRuntimeResult(report)
+            CompatReportStore.markDialogShown(merged.fingerprint)
+            CompatReportStore.pendingInteractiveScan = false
+            CompatReportStore.pendingDialog = false
+            CompatReportStore.save(merged)
             mainHandler.post {
+                cancelWatchdog()
                 progress.dismissSafe()
-                CompatReportStore.markDialogShown(merged.fingerprint)
-                CompatReportStore.pendingInteractiveScan = false
-                CompatReportStore.pendingDialog = false
-                CompatReportStore.save(merged)
                 ResultDialog(activity, merged).show()
                 Toast.makeText(
                     activity,
@@ -276,7 +312,8 @@ object CompatCheckUi {
                 scanning.set(false)
                 sessionDone.set(true)
             }
-        }.start()
+        }.apply { isDaemon = true }.start()
+        armWatchdog(progress, activity)
     }
 
     private fun isMainUi(activity: Activity): Boolean {

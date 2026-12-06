@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 object DexKitCache {
     private const val TAG = "OKK-DexKitCache"
+
     @Volatile private var isLoaded = false
     private val cacheMap = ConcurrentHashMap<String, String>()
     @Volatile private var cacheFile: File? = null
@@ -34,6 +35,14 @@ object DexKitCache {
         }
     }
 
+    /**
+     * 每次 put 立即落盘。
+     *
+     * 曾尝试 dirty + 800ms 后台节流落盘，但启动期密集 put 后用户若在主界面就绪前
+     * 杀掉微信后台，定时器来不及触发，适配结果整批丢失 → 重进读到旧缓存，
+     * 被迫反复重进才落盘成功（现场日志：连续三次均 loaded 19 entries 不增长）。
+     * 落盘是低频事件（每版本仅一批 30~40 项），同步写代价可接受，可靠性优先。
+     */
     @Synchronized
     private fun save() {
         val file = cacheFile ?: return
@@ -48,6 +57,9 @@ object DexKitCache {
             }
         }
     }
+
+    /** 兼容：探针完成等明确节点的主动落盘（当前实现每次 put 已同步落盘，此处为空操作）。 */
+    fun flush() = save()
 
     fun get(context: Context, key: String): String? {
         ensureLoaded(context)
@@ -80,8 +92,10 @@ object DexKitCache {
 
     fun putList(context: Context, key: String, list: List<String>) {
         // 负结果不落盘：一次瞬时失败（native 未就绪）不应永久毒化该版本缓存。
+        // 但如果此前已有缓存，必须清掉旧结果并落盘。
         if (list.isEmpty()) {
-            cacheMap.remove(key)
+            ensureLoaded(context)
+            if (cacheMap.remove(key) != null) save()
             return
         }
         put(context, key, list.joinToString(","))

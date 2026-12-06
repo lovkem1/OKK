@@ -14,6 +14,7 @@ import android.util.Log
 import android.view.View
 import android.widget.TextView
 import android.widget.Toast
+import io.github.lovkem1.okk.core.utils.MessageSendState
 import io.github.lovkem1.okk.core.xposed.XC_MethodHook
 import io.github.lovkem1.okk.core.xposed.XposedBridge
 import io.github.lovkem1.okk.core.xposed.XposedHelpers
@@ -259,42 +260,8 @@ object RealNameTailHook {
      * 与 ChatEnhanceHook.readIsSend 保持一致，避免误把对方消息当成自己。
      * 微信：field_isSend == 1 为自己。
      */
-    private fun isSelfMessage(message: Any): Boolean {
-        // 1) 字段 field_isSend（最稳）
-        runCatching {
-            var c: Class<*>? = message.javaClass
-            while (c != null && c != Any::class.java) {
-                runCatching {
-                    val f = c.getDeclaredField("field_isSend")
-                    f.isAccessible = true
-                    val v = f.get(message)
-                    return when (v) {
-                        is Number -> v.toInt() == 1
-                        is Boolean -> v
-                        else -> false
-                    }
-                }
-                c = c.superclass
-            }
-        }
-        // 2) 方法 getIsSend / isSend（不要扫 E0 等短名，易撞其它语义）
-        for (name in listOf("getIsSend", "isSend")) {
-            val m = runCatching {
-                message.javaClass.methods.firstOrNull {
-                    it.name == name && it.parameterTypes.isEmpty()
-                }
-            }.getOrNull() ?: continue
-            val v = runCatching {
-                m.isAccessible = true
-                m.invoke(message)
-            }.getOrNull()
-            when (v) {
-                is Number -> return v.toInt() == 1
-                is Boolean -> return v
-            }
-        }
-        return false
-    }
+    private fun isSelfMessage(message: Any): Boolean =
+        MessageSendState.isSelf(message)
 
     // ── CGI 查询 ───────────────────────────────────────────────────────────
 

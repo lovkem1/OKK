@@ -12,6 +12,7 @@ import android.text.style.ReplacementSpan
 import android.util.Log
 import android.view.View
 import android.widget.TextView
+import io.github.lovkem1.okk.core.utils.MessageSendState
 import io.github.lovkem1.okk.core.xposed.XposedBridge
 import io.github.lovkem1.okk.core.xposed.XposedHelpers
 import org.luckypray.dexkit.DexKitBridge
@@ -484,38 +485,8 @@ object MemberTitleHook {
             .takeIf { it.isNotBlank() }
             ?: fallback
 
-    private fun isSelfMessage(message: Any): Boolean {
-        runCatching {
-            var c: Class<*>? = message.javaClass
-            while (c != null && c != Any::class.java) {
-                runCatching {
-                    val f = c.getDeclaredField("field_isSend")
-                    f.isAccessible = true
-                    val v = f.get(message)
-                    return when (v) {
-                        is Number -> v.toInt() == 1
-                        is Boolean -> v
-                        else -> false
-                    }
-                }
-                c = c.superclass
-            }
-        }
-        for (name in listOf("getIsSend", "isSend")) {
-            val m = message.javaClass.methods.firstOrNull {
-                it.name == name && it.parameterTypes.isEmpty()
-            } ?: continue
-            val v = runCatching {
-                m.isAccessible = true
-                m.invoke(message)
-            }.getOrNull()
-            when (v) {
-                is Number -> return v.toInt() == 1
-                is Boolean -> return v
-            }
-        }
-        return false
-    }
+    private fun isSelfMessage(message: Any): Boolean =
+        MessageSendState.isSelf(message)
 
     private fun firstIntField(obj: Any): Int? {
         var c: Class<*>? = obj.javaClass

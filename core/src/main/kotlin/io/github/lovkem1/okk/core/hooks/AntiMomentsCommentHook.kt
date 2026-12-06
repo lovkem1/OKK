@@ -36,12 +36,21 @@ object AntiMomentsCommentHook {
     fun install(context: Context, classLoader: ClassLoader, modulePath: String? = null) {
         if (!installed.compareAndSet(false, true)) return
         xlog("install enabled=${isEnabled()}")
+        // 5 组查询共用一次 native 加载与 bridge，去掉 5 次重复包装。
+        loadDexKitNative(context, modulePath)
         var n = 0
-        n += installSnsCommentStorageHooks(context, classLoader, modulePath)
-        n += installSetCommentDelFlag(context, classLoader, modulePath)
-        n += installConvertFrom(context, classLoader, modulePath)
-        n += installExecSqlSafety(context, classLoader, modulePath)
-        n += installSetAttrBufMerge(context, classLoader, modulePath)
+        io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
+            // 每块独立兜底：一块失败不影响其余 hook 安装（与原 5 组各自 runCatching 等价）。
+            fun installSafely(label: String, block: () -> Int) {
+                n += runCatching(block).onFailure { xlog("$label fail: ${it.message}") }
+                    .getOrDefault(0)
+            }
+            installSafely("SnsCommentStorage") { installSnsCommentStorageHooks(bridge, classLoader) }
+            installSafely("setCommentDelFlag") { installSetCommentDelFlag(bridge, classLoader) }
+            installSafely("convertFrom") { installConvertFrom(bridge, classLoader) }
+            installSafely("execSqlSafety") { installExecSqlSafety(bridge, classLoader) }
+            installSafely("setAttrBufMerge") { installSetAttrBufMerge(bridge, classLoader) }
+        } ?: xlog("DexKit bridge unavailable, comment revoke hooks skipped")
         // 不整段吞 processCommentDelAction：放行以便 setCommentDelFlag/setAttrBuf 钩子完成打标
         xlog("install done hooks=$n")
         ModuleLog.i("朋友圈评论防撤回已安装 hooks=$n")
@@ -52,14 +61,7 @@ object AntiMomentsCommentHook {
 
     // ── 1. SnsCommentStorage.deleteComment / deleteBySnsId ────────────────
 
-    private fun installSnsCommentStorageHooks(
-        context: Context,
-        classLoader: ClassLoader,
-        modulePath: String?
-    ): Int {
-        return runCatching {
-            loadDexKitNative(context, modulePath)
-            io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
+    private fun installSnsCommentStorageHooks(bridge: DexKitBridge, classLoader: ClassLoader): Int {
                 var count = 0
                 count += hookByStrings(
                     bridge,
@@ -77,11 +79,7 @@ object AntiMomentsCommentHook {
                 ) { m ->
                     hookMarkAndBlockDelete(m, single = false, "deleteBySnsId")
                 }
-                count
-            }
-        }.onFailure {
-            xlog("SnsCommentStorage DexKit fail: ${it.message}")
-        }.getOrNull() ?: 0
+        return count
     }
 
     /**
@@ -152,15 +150,8 @@ object AntiMomentsCommentHook {
 
     // ── 2. setCommentDelFlag ──────────────────────────────────────────────
 
-    private fun installSetCommentDelFlag(
-        context: Context,
-        classLoader: ClassLoader,
-        modulePath: String?
-    ): Int {
-        return runCatching {
-            loadDexKitNative(context, modulePath)
-            io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
-                hookByStrings(
+    private fun installSetCommentDelFlag(bridge: DexKitBridge, classLoader: ClassLoader): Int {
+                return hookByStrings(
                     bridge,
                     classLoader,
                     listOf("setCommentDelFlag", "com.tencent.mm.plugin.sns.storage.SnsComment"),
@@ -182,10 +173,6 @@ object AntiMomentsCommentHook {
                         true
                     }.getOrDefault(false)
                 }
-            }
-        }.onFailure {
-            xlog("setCommentDelFlag fail: ${it.message}")
-        }.getOrNull() ?: 0
     }
 
     private fun markEntityInMemory(entity: Any) {
@@ -202,15 +189,8 @@ object AntiMomentsCommentHook {
 
     // ── 3. convertFrom(Cursor) 救援历史软删 ───────────────────────────────
 
-    private fun installConvertFrom(
-        context: Context,
-        classLoader: ClassLoader,
-        modulePath: String?
-    ): Int {
-        return runCatching {
-            loadDexKitNative(context, modulePath)
-            io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
-                hookByStrings(
+    private fun installConvertFrom(bridge: DexKitBridge, classLoader: ClassLoader): Int {
+                return hookByStrings(
                     bridge,
                     classLoader,
                     listOf("convertFrom", "com.tencent.mm.plugin.sns.storage.SnsComment"),
@@ -259,22 +239,11 @@ object AntiMomentsCommentHook {
                         true
                     }.getOrDefault(false)
                 }
-            }
-        }.onFailure {
-            xlog("convertFrom fail: ${it.message}")
-        }.getOrNull() ?: 0
     }
 
     // ── 4. execSQL 安全网 ─────────────────────────────────────────────────
 
-    private fun installExecSqlSafety(
-        context: Context,
-        classLoader: ClassLoader,
-        modulePath: String?
-    ): Int {
-        return runCatching {
-            loadDexKitNative(context, modulePath)
-            io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
+    private fun installExecSqlSafety(bridge: DexKitBridge, classLoader: ClassLoader): Int {
                 var count = 0
                 count += hookByStrings(
                     bridge,
@@ -314,11 +283,7 @@ object AntiMomentsCommentHook {
                 ) { method ->
                     hookContentValuesUpdate(method)
                 }
-                count
-            }
-        }.onFailure {
-            xlog("execSQL safety fail: ${it.message}")
-        }.getOrNull() ?: 0
+        return count
     }
 
     private fun hookContentValuesUpdate(method: Method): Boolean {
@@ -394,15 +359,8 @@ object AntiMomentsCommentHook {
 
     // ── 5. setAttrBuf：合并被删评论 + [已删除] ────────────────────────────
 
-    private fun installSetAttrBufMerge(
-        context: Context,
-        classLoader: ClassLoader,
-        modulePath: String?
-    ): Int {
-        return runCatching {
-            loadDexKitNative(context, modulePath)
-            io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
-                hookByStrings(
+    private fun installSetAttrBufMerge(bridge: DexKitBridge, classLoader: ClassLoader): Int {
+                return hookByStrings(
                     bridge,
                     classLoader,
                     listOf("setAttrBuf", "com.tencent.mm.plugin.sns.storage.SnsInfo"),
@@ -432,10 +390,6 @@ object AntiMomentsCommentHook {
                         true
                     }.getOrDefault(false)
                 }
-            }
-        }.onFailure {
-            xlog("setAttrBuf merge fail: ${it.message}")
-        }.getOrNull() ?: 0
     }
 
     /**
