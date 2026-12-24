@@ -33,6 +33,13 @@ data class ProbeContext(
     fun anyClass(vararg names: String): Boolean =
         names.any { classExists(it) }
 
+    /** 基于可配置规则 + DexKit 类名识别，避免写死单一混淆类名。 */
+    fun classByRule(key: String): Boolean =
+        DexClassNameResolver.resolveFromProbe(this, key) != null
+
+    fun anyClassByRule(vararg keys: String): Boolean =
+        keys.any { classByRule(it) }
+
     fun methodByStrings(vararg strings: String): Boolean {
         val b = bridge ?: return false
         return runCatching {

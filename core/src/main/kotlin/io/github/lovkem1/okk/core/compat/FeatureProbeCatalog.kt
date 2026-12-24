@@ -4,8 +4,8 @@ package io.github.lovkem1.okk.core.compat
  * 与 HookEntry 安装名一一对应的探针表。
  * FAIL → 不安装对应 Hook；PARTIAL / OK → 安装。
  *
- * 所有探针优先使用 DexKit 字符串锚点（methodByStrings / classByStrings），
- * 确保在不同混淆批次下也能正确检测，fallback 为稳定类名 classExists。
+ * 所有探针优先使用 DexKit 字符串锚点与 [DexClassNameResolver] 可配置类名识别，
+ * 不在代码中写死单一混淆类名或固定版本判断条件；新增版本只需增补 [AdaptationConfig]。
  */
 object FeatureProbeCatalog {
 
@@ -25,34 +25,28 @@ object FeatureProbeCatalog {
 
     val all: List<FeatureProbe> = listOf(
         p("SettingsEntry", "设置入口") { ctx ->
-            // 设置页类名高度稳定，classExists 即可
             when {
-                ctx.classExists(WeChatClassNames.SETTING_GROUP_PERSONAL) &&
-                    ctx.classExists(WeChatClassNames.MAIN_SETTINGS_UI) ->
+                ctx.classByRule("SETTING_GROUP_PERSONAL") && ctx.classByRule("MAIN_SETTINGS_UI") ->
                     OK("MainSettingsUI + PersonalInfo")
-                ctx.classExists(WeChatClassNames.MAIN_SETTINGS_UI) ||
-                    ctx.classExists(WeChatClassNames.LEGACY_SETTINGS_UI) ->
+                ctx.classByRule("MAIN_SETTINGS_UI") || ctx.classByRule("LEGACY_SETTINGS_UI") ->
                     PARTIAL("仅部分设置页类")
                 else -> FAIL("未找到设置页类")
             }
         },
         p("SettingsEntryPlus", "加号菜单入口") { ctx ->
-            // SettingsEntryHook 注入设置页/加号菜单入口，DexKit 字符串锚点全版本命中
             when {
                 ctx.methodByStrings("MicroMsg.SettingDataSource") ||
                     ctx.classByStrings("MicroMsg.SettingDataSource") ->
                     OK("SettingDataSource 特征")
-                ctx.classExists(WeChatClassNames.MAIN_SETTINGS_UI) ||
-                    ctx.classExists(WeChatClassNames.LEGACY_SETTINGS_UI) ->
+                ctx.classByRule("MAIN_SETTINGS_UI") || ctx.classByRule("LEGACY_SETTINGS_UI") ->
                     PARTIAL("仅设置页类")
                 else -> FAIL("未找到加号菜单锚点")
             }
         },
-        // ── 以下 13 个探针统一使用 DexKit 字符串锚点为主路径 ────────────────
         p("HideHomeDivider", "隐藏首页分隔线") { ctx ->
             when {
-                ctx.methodByStrings("MicroMsg.LauncherUI") ||
-                    ctx.classExists(WeChatClassNames.LAUNCHER_UI) ||
+                ctx.classByRule("LAUNCHER_UI") ||
+                    ctx.methodByStrings("MicroMsg.LauncherUI") ||
                     ctx.classByStrings("MicroMsg.LauncherUI") ->
                     OK("LauncherUI")
                 else -> FAIL("无 LauncherUI")
@@ -60,8 +54,8 @@ object FeatureProbeCatalog {
         },
         p("FoldBannerPin", "折叠顶栏") { ctx ->
             when {
-                ctx.methodByStrings("MicroMsg.LauncherUI") ||
-                    ctx.classExists(WeChatClassNames.LAUNCHER_UI) ||
+                ctx.classByRule("LAUNCHER_UI") ||
+                    ctx.methodByStrings("MicroMsg.LauncherUI") ||
                     ctx.classByStrings("MicroMsg.LauncherUI") ->
                     OK("LauncherUI")
                 else -> FAIL("无 LauncherUI")
@@ -69,23 +63,20 @@ object FeatureProbeCatalog {
         },
         p("BottomTabIcon", "底栏图标") { ctx ->
             when {
-                ctx.methodByStrings("MicroMsg.LauncherUIBottomTabView") ||
-                    ctx.classByStrings("MicroMsg.LauncherUIBottomTabView") ||
-                    ctx.classExists("com.tencent.mm.ui.LauncherUIBottomTabView") ||
-                    ctx.classExists("com.tencent.mm.ui.MainTabUI") ->
+                ctx.classByRule("BOTTOM_TAB_VIEW") || ctx.classByRule("MAIN_TAB_UI") ||
+                    ctx.methodByStrings("MicroMsg.LauncherUITabView") ||
+                    ctx.classByStrings("MicroMsg.LauncherUITabView") ->
                     OK("底栏类")
-                ctx.methodByStrings("MicroMsg.LauncherUI") ||
-                    ctx.classExists(WeChatClassNames.LAUNCHER_UI) ->
+                ctx.classByRule("LAUNCHER_UI") || ctx.methodByStrings("MicroMsg.LauncherUI") ->
                     PARTIAL("仅 LauncherUI")
                 else -> FAIL("无底栏锚点")
             }
         },
         p("BottomTabFloating", "悬浮底栏") { ctx ->
             when {
-                ctx.methodByStrings("updateMainTabUnread", "MicroMsg.LauncherUITabView") ||
-                    ctx.methodByStrings("[updateFriendTabUnread]") ||
-                    ctx.classExists("com.tencent.mm.ui.MainTabUI") ||
-                    ctx.classExists(WeChatClassNames.LAUNCHER_UI) ->
+                ctx.classByRule("MAIN_TAB_UI") || ctx.classByRule("LAUNCHER_UI") ||
+                    ctx.methodByStrings("updateMainTabUnread", "MicroMsg.LauncherUITabView") ||
+                    ctx.methodByStrings("[updateFriendTabUnread]") ->
                     OK("主界面")
                 ctx.methodByStrings("MicroMsg.LauncherUI") ->
                     PARTIAL("仅 LauncherUI 特征")
@@ -96,8 +87,8 @@ object FeatureProbeCatalog {
             OK("通用 Bitmap 路径")
         },
         p("FloatingQuickEntry", "悬浮快捷入口") { ctx ->
-            val launcher = ctx.classExists(WeChatClassNames.LAUNCHER_UI) ||
-                ctx.classExists("com.tencent.mm.ui.MainTabUI") ||
+            val launcher = ctx.classByRule("LAUNCHER_UI") ||
+                ctx.classByRule("MAIN_TAB_UI") ||
                 ctx.classByStrings("MicroMsg.LauncherUI.MainTabUI")
             when {
                 launcher -> OK("LauncherUI/MainTabUI 主界面")
@@ -106,8 +97,8 @@ object FeatureProbeCatalog {
         },
         p("ThemeWallpaper", "主题壁纸") { ctx ->
             when {
-                ctx.methodByStrings("MicroMsg.LauncherUI") ||
-                    ctx.classExists(WeChatClassNames.LAUNCHER_UI) ||
+                ctx.classByRule("LAUNCHER_UI") ||
+                    ctx.methodByStrings("MicroMsg.LauncherUI") ||
                     ctx.classByStrings("MicroMsg.LauncherUI") ->
                     OK("LauncherUI")
                 else -> FAIL("无 LauncherUI")
@@ -116,21 +107,19 @@ object FeatureProbeCatalog {
         p("AntiRevoke", "防撤回") { ctx ->
             when {
                 ctx.methodByStrings("doRevokeMsg xmlSrvMsgId=") ||
-                    ctx.methodByStrings(WeChatClassNames.DO_REVOKE_LOG) ->
+                    ctx.methodByStrings(WeChatClassNames.DO_REVOKE_LOG) ||
+                    ctx.classByRule("DO_REVOKE") ->
                     OK("doRevokeMsg 特征")
-                ReflectCompat.findClass(WeChatClassNames.Obfuscated69.DO_REVOKE, ctx.classLoader) != null ->
-                    PARTIAL("仅混淆兜底类")
                 else -> FAIL("未找到撤回入口")
             }
         },
         p("ChatEnhance", "聊天增强") { ctx ->
-            val footer = ctx.methodByStrings("MicroMsg.ChatFooter") ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
+            val footer = ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.ChatFooter") ||
                 ctx.classByStrings("MicroMsg.ChatFooter")
-            val text = ctx.methodByStrings("MicroMsg.MMNeatTextView") ||
-                ctx.classExists(WeChatClassNames.MM_NEAT_TEXT) ||
-                ctx.classExists(WeChatClassNames.X2C_TEXT) ||
-                ctx.classByStrings("MicroMsg.MMNeatTextView")
+            val text = ctx.classByRule("MM_NEAT_TEXT") || ctx.classByRule("X2C_TEXT") ||
+                ctx.methodByStrings("MicroMsg.MMNeat7extView") ||
+                ctx.classByStrings("MicroMsg.MMNeat7extView")
             when {
                 footer && text -> OK("ChatFooter + 文本")
                 footer || text -> PARTIAL("聊天控件不完整")
@@ -138,39 +127,36 @@ object FeatureProbeCatalog {
             }
         },
         p("BlockTypingReport", "禁止输入状态") { ctx ->
-            // 锚点基于 WeKit DisableTypingStatusUploading：MMTypingSend.Req 上传请求
             when {
-                ctx.classByStrings(
-                    "null cannot be cast to non-null type com.tencent.mm.protocal.MMTypingSend.Req",
-                    "autoAuth"
-                ) || ctx.methodByStrings(
-                    "null cannot be cast to non-null type com.tencent.mm.protocal.MMTypingSend.Req",
-                    "autoAuth"
-                ) -> OK("MMTypingSend.Req + autoAuth 上传请求")
+                ctx.methodByStrings("doDirectSend disable send typing, return!") ||
+                    ctx.classByRule("MM_TYPING_SEND") ||
+                    ctx.classByStrings(
+                        "null cannot be cast to non-null type com.tencent.mm.protocal.MMTypingSend.Req",
+                        "autoAuth"
+                    ) -> OK("TypingSend / 上传请求特征")
                 ctx.methodByStrings("[doDirectSend] mChattingContext is null!") ||
-                    ctx.classByStrings("MicroMsg.SignallingComponent") ->
+                    ctx.classByRule("SIGNALLING_COMPONENT") ->
                     PARTIAL("SignallingComponent 聊天组件兜底")
                 else -> FAIL("无正在输入上传锚点")
             }
         },
         p("QuoteDeleteClear", "删除清引用") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.ChatFooter") ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
+            if (ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.ChatFooter") ||
                 ctx.classByStrings("MicroMsg.ChatFooter")
             ) OK("ChatFooter")
             else FAIL("无 ChatFooter")
         },
         p("EditMessage", "修改消息") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.MMNeatTextView") ||
-                ctx.classExists(WeChatClassNames.MM_NEAT_TEXT) ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
-                ctx.classByStrings("MicroMsg.MMNeatTextView")
+            if (ctx.classByRule("MM_NEAT_TEXT") || ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.MMNeat7extView") ||
+                ctx.classByStrings("MicroMsg.MMNeat7extView")
             ) OK("聊天区")
             else FAIL("无聊天锚点")
         },
         p("InputStats", "输入统计") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.ChatFooter") ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
+            if (ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.ChatFooter") ||
                 ctx.classByStrings("MicroMsg.ChatFooter")
             ) OK("ChatFooter")
             else FAIL("无 ChatFooter")
@@ -197,53 +183,46 @@ object FeatureProbeCatalog {
         p("MomentsAdBlock", "朋友圈广告") { ctx ->
             if (ctx.classByStrings("MicroMsg.SnsInfoStorage") ||
                 ctx.methodByStrings("MicroMsg.LauncherUI") ||
-                ctx.classExists(WeChatClassNames.LAUNCHER_UI)
+                ctx.classByRule("LAUNCHER_UI")
             ) OK("朋友圈/主界面锚点")
             else FAIL("无锚点")
         },
         p("MomentsAutoPlayOff", "朋友圈视频不自动播放") { ctx ->
-            // 定位方式 = WeKit 同源：dex 里的字符串常量（"checkAutoPlay" / "SnsAutoPlayUtil"），
-            // 类名在 8.0.79 上已对不上，所以「类不存在」不能判定为 FAIL。
             val byDex = ctx.methodByStrings("checkAutoPlay", "SnsAutoPlayUtil") ||
                 ctx.methodByStrings("checkAutoPlay") ||
                 ctx.methodByStrings("SnsAutoPlayUtil")
-            val byName = ctx.anyClass(
-                "com.tencent.mm.plugin.sns.util.SnsAutoPlayUtil",
-                "com.tencent.mm.plugin.sns.ui.improve.util.ImproveAutoPlayManager",
-                "com.tencent.mm.plugin.sns.ui.improve.util.ImproveAutoPlayManager\$autoPlay\$2"
-            )
+            val byRule = ctx.classByRule("SNS_AUTO_PLAY")
             when {
                 byDex -> OK("DexKit 字符串锚点 checkAutoPlay")
-                byName -> PARTIAL("仅类名锚点，运行期按类扫描")
+                byRule -> PARTIAL("仅类名锚点，运行期按类扫描")
                 else -> PARTIAL("运行期按 DexKit + 类名双路定位")
             }
         },
         p("ProfileId", "资料页 ID") { ctx ->
             when {
-                ctx.methodByStrings("MicroMsg.ContactInfoUI") ||
-                    ctx.classExists(WeChatClassNames.CONTACT_INFO_UI) ||
+                ctx.classByRule("CONTACT_INFO_UI") ||
+                    ctx.methodByStrings("MicroMsg.ContactInfoUI") ||
                     ctx.classByStrings("MicroMsg.ContactInfoUI") ->
                     OK("ContactInfoUI")
                 else -> FAIL("无 ContactInfoUI")
             }
         },
         p("RealNameTail", "实名尾字") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.MMNeatTextView") ||
-                ctx.classExists(WeChatClassNames.MM_NEAT_TEXT) ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
-                ctx.classByStrings("MicroMsg.MMNeatTextView")
+            if (ctx.classByRule("MM_NEAT_TEXT") || ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.MMNeat7extView") ||
+                ctx.classByStrings("MicroMsg.MMNeat7extView")
             ) OK("聊天文本")
             else FAIL("无聊天锚点")
         },
         p("MemberTitle", "群员头衔") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.MMNeatTextView") ||
-                ctx.classExists(WeChatClassNames.MM_NEAT_TEXT) ||
-                ctx.classByStrings("MicroMsg.MMNeatTextView")
+            if (ctx.classByRule("MM_NEAT_TEXT") ||
+                ctx.methodByStrings("MicroMsg.MMNeat7extView") ||
+                ctx.classByStrings("MicroMsg.MMNeat7extView")
             ) OK("文本控件")
             else FAIL("无文本控件")
         },
         p("DisableHotUpdate", "禁用热更新") { ctx ->
-            if (ctx.classExists("com.tencent.tinker.loader.shareutil.ShareTinkerInternals") ||
+            if (ctx.classByRule("TINKER_INTERNALS") ||
                 ctx.classByStrings("Tinker.TinkerInternals")
             ) OK("Tinker")
             else OK("热更新拦截（通用路径）")
@@ -252,30 +231,26 @@ object FeatureProbeCatalog {
             OK("系统定位接口")
         },
         p("AutoLoginWin", "PC 自动登录") { ctx ->
-            if (ctx.anyClass(
-                    "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI",
-                    "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI2"
-                )
-            ) OK("登录页")
+            if (ctx.classByRule("EXT_DEVICE_LOGIN_UI")) OK("登录页")
             else OK("登录页（动态解析）")
         },
         p("SystemCamera", "系统相机") { ctx ->
-            if (ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
+            if (ctx.classByRule("CHAT_FOOTER") ||
                 ctx.classByStrings("MicroMsg.ChatFooter") ||
                 ctx.methodByStrings("MicroMsg.ChatFooter")
             ) OK("ChatFooter")
             else OK("系统相机（通用路径）")
         },
         p("RemoveLimitsDuringCalls", "通话无限制") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.Voip") ||
-                ctx.classByStrings("MicroMsg.Voip") ||
-                ctx.classExists("com.tencent.mm.plugin.voip.model.VoipMgr")
+            if (ctx.classByRule("VOIP_MGR") ||
+                ctx.methodByStrings("MicroMsg.Voip") ||
+                ctx.classByStrings("MicroMsg.Voip")
             ) OK("VoipMgr")
             else OK("通话无限制（通用路径）")
         },
         p("ChatToolbar", "聊天工具栏") { ctx ->
-            if (ctx.methodByStrings("MicroMsg.ChatFooter") ||
-                ctx.classExists(WeChatClassNames.CHAT_FOOTER) ||
+            if (ctx.classByRule("CHAT_FOOTER") ||
+                ctx.methodByStrings("MicroMsg.ChatFooter") ||
                 ctx.classByStrings("MicroMsg.ChatFooter")
             ) OK("ChatFooter")
             else FAIL("无 ChatFooter 锚点")
@@ -283,19 +258,18 @@ object FeatureProbeCatalog {
         p("ConversationListStyle", "会话列表卡片") { ctx ->
             if (ctx.methodByStrings("sql is null ") ||
                 ctx.classByStrings("MicroMsg.MainUI") ||
-                ctx.classExists(WeChatClassNames.LAUNCHER_UI)
+                ctx.classByRule("LAUNCHER_UI")
             ) OK("MainUI / 会话列表")
             else OK("会话列表（通用路径）")
         },
         p("CloseFriend", "密友功能") { ctx ->
             if (ctx.classByStrings("MicroMsg.SnsInfoStorage") ||
                 ctx.classByStrings("MicroMsg.ConversationStorage") ||
-                ctx.classExists(WeChatClassNames.LAUNCHER_UI)
+                ctx.classByRule("LAUNCHER_UI")
             ) OK("存储 / 密友过滤")
             else OK("密友（通用路径）")
         },
         p("DownloadRedirect", "下载重定向") { ctx ->
-            // 锚点基于 WeKit 逆向（cn76 已验证：AppMsgLogic 日志串 + vfs 特征串均命中）
             when {
                 ctx.methodByStrings("summerbig initDownloadAttach msgLocalId[%d], msgXml[%s], downloadPath[%s]") &&
                     ctx.methodByStrings("summerbig initDownloadAttach ret[%b], rowid[%d], field_totalLen[%d], type[%d], isLargeFile[%d], destFile[%s], msgLocalId[%s], stack[%s]") ->
@@ -307,7 +281,6 @@ object FeatureProbeCatalog {
             }
         },
         p("ConversationGrouping", "会话分组") { ctx ->
-            // 锚点基于 WeKit 逆向（8.0.76/3141 已验证：SQLite wrapper 双串 + MainUI onTabCreate）
             when {
                 ctx.methodByStrings("sql is null ") &&
                     (ctx.methodByStrings("onTabCreate, %d") || ctx.classByStrings("MicroMsg.MainUI")) ->
@@ -318,7 +291,6 @@ object FeatureProbeCatalog {
             }
         },
         p("SwipeDeleteKeep", "左滑删除存记录") { ctx ->
-            // 锚点参考 WeKit WeConversationApi：ConversationStorage.delChatContact + doDeleteConv 工作方法
             when {
                 ctx.classByStrings("MicroMsg.ConversationStorage", "delChatContact username:") &&
                     ctx.methodByStrings("MicroMsg.ConvDelLogic", "oplog modContact user:%s") ->

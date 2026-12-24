@@ -94,4 +94,47 @@ class AntiRevokeLogicTest {
             )
         )
     }
+
+    @Test
+    fun keepSelfRewritesSelfRevokeToBlockedNotice() {
+        // 打开「保留自己撤回」后，自己撤回不再 Ignore，而是变成 [已阻止] 提示
+        val action = AntiRevokeLogic.analyze(
+            update = RevokeUpdate("message", 1L, 10000, "你撤回了一条消息"),
+            original = null,
+            keepSelf = true
+        )
+        assertEquals(
+            RevokeAction.KeepRevokeNotice("你撤回了一条消息[已阻止]"),
+            action
+        )
+    }
+
+    @Test
+    fun matchesRevokeMenuTitleInBothLanguages() {
+        assertTrue(AntiRevokeLogic.isRevokeMenuTitle("撤回"))
+        assertTrue(AntiRevokeLogic.isRevokeMenuTitle(" 撤回 "))
+        assertTrue(AntiRevokeLogic.isRevokeMenuTitle("Recall"))
+        assertTrue(AntiRevokeLogic.isRevokeMenuTitle("recall message"))
+        assertFalse(AntiRevokeLogic.isRevokeMenuTitle("删除"))
+        assertFalse(AntiRevokeLogic.isRevokeMenuTitle("转发"))
+        assertFalse(AntiRevokeLogic.isRevokeMenuTitle(null))
+        assertFalse(AntiRevokeLogic.isRevokeMenuTitle(""))
+    }
+
+    @Test
+    fun matchesDeleteMenuTitle() {
+        assertTrue(AntiRevokeLogic.isDeleteMenuTitle("删除"))
+        assertTrue(AntiRevokeLogic.isDeleteMenuTitle("Delete"))
+        assertFalse(AntiRevokeLogic.isDeleteMenuTitle("撤回"))
+        assertFalse(AntiRevokeLogic.isDeleteMenuTitle(null))
+    }
+
+    @Test
+    fun detectsLooseRevokePayloads() {
+        assertTrue(AntiRevokeLogic.looksLikeRevoke("<sysmsg type=\"revokemsg\">"))
+        assertTrue(AntiRevokeLogic.looksLikeRevoke("<sysmsg>MM_DATA_SYSCMD recall</sysmsg>"))
+        assertFalse(AntiRevokeLogic.looksLikeRevoke("普通文本消息"))
+        assertTrue(AntiRevokeLogic.isSelfRevoke("you recalled a message"))
+        assertFalse(AntiRevokeLogic.isSelfRevoke("AAA撤回了一条消息"))
+    }
 }

@@ -25,6 +25,8 @@ object AntiRevokeHook {
 
     private val dexKitNativeLoaded = AtomicBoolean(false)
     private val dexKitHooksAttempted = AtomicBoolean(false)
+    /** 与 [sourceHookInstalled] 分开：避免 hook 安装抛错时仍把自检报成 OK。 */
+    private val sourceHookAttempted = AtomicBoolean(false)
     private val sourceHookInstalled = AtomicBoolean(false)
     private val dbHookInstalled = AtomicBoolean(false)
     private val storageScanAttempted = AtomicBoolean(false)
@@ -55,55 +57,25 @@ object AntiRevokeHook {
     var isEnabled = true
 
     @Volatile private var selfRevokeActionAt = 0L
+    /** 最近一次点击「撤回」的目标消息 id 与会话：用于精准拦截那次 lvbuffer 写库并复用统一撤回提示。 */
+    @Volatile private var selfRevokeMsgId = 0L
+    @Volatile private var selfRevokeTalker = ""
     @Volatile private var wcdbGuardInstalled = false
 
+    /** 防止「插入撤回提示」自身再被自撤回拦截命中。 */
+    @Volatile private var insertingSelfNotice = false
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
     /** 用户点击长按菜单的「撤回」时调用：随后几秒内拦掉微信本地把自己的消息删/改成撤回提示的写库动作。 */
-    fun onRevokeActionClicked(msgId: Long = 0L) {
+    fun onRevokeActionClicked(msgId: Long = 0L, talker: String = "") {
         selfRevokeActionAt = System.currentTimeMillis()
-        xlog("revoke menu clicked msgId=$msgId guard=armed")
+        selfRevokeMsgId = msgId
+        selfRevokeTalker = talker
+        xlog("revoke menu clicked msgId=$msgId talkerLen=${talker.length} guard=armed")
     }
 
     private fun selfRevokeGuardActive(): Boolean =
         System.currentTimeMillis() - selfRevokeActionAt in 0..8000L
-
-    /** 开启「保留自己撤回」时，长按菜单的「撤回」点击需要在分发前直接吞掉。 */
-    fun shouldSwallowSelfRevokeClick(): Boolean {
-        val options = AppFeatureConfig.load()
-        return options.antiRevoke && options.keepSelfRevoke
-    }
-
-    /**
-     * 微信 8.0.79 自己撤回会先在内存里把原消息改写成「你撤回了一条消息」并刷新 UI，
-     * 之后才写库/发网络撤回指令。源头拦截（l41.t.c）与 WCDB 写库守卫都发生在改写之后，
-     * 拦不住本地展示。这里从系统菜单分发的根节点吞掉「撤回」点击，消息即可原样保留。
-     * 独立于转发增强安装，保证 forward_enhance 关闭时也生效。
-     */
-    private val revokeClickHookInstalled = AtomicBoolean(false)
-
-    private fun hookRevokeMenuItemClick(classLoader: ClassLoader) {
-        if (!revokeClickHookInstalled.compareAndSet(false, true)) return
-        runCatching {
-            val impl = XposedHelpers.findClass(
-                "com.android.internal.view.menu.MenuItemImpl", classLoader
-            )
-            val invoke = impl.declaredMethods.firstOrNull {
-                it.name == "invoke" && it.parameterTypes.isEmpty()
-            } ?: return@runCatching
-            invoke.isAccessible = true
-            XposedBridge.hookMethod(invoke, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    runCatching {
-                        val item = param.thisObject as? android.view.MenuItem ?: return
-                        val title = runCatching { item.title?.toString() }.getOrNull().orEmpty()
-                        if (title != "撤回" || !shouldSwallowSelfRevokeClick()) return
-                        xlog("SWALLOWED self revoke menu click (system invoke)")
-                        param.setResult(true)
-                    }
-                }
-            })
-            xlog("hooked self revoke menu click (system invoke)")
-        }.onFailure { xlog("hook self revoke menu click fail: ${it.message}") }
-    }
 
     fun install(context: Context, classLoader: ClassLoader, modulePath: String? = null) {
         if (!isEnabled) return
@@ -119,7 +91,6 @@ object AntiRevokeHook {
         hookStorageMutatorDiagnostics(classLoader)
         hookMessageMutationDiagnostics(classLoader)
         hookWcdbSelfRevokeGuard(classLoader)
-        hookRevokeMenuItemClick(classLoader)
         // install 自检：撤回源头方法未命中则防撤回不可能生效，标 PARTIAL
         val sourceOk = sourceHookInstalled.get()
         io.github.lovkem1.okk.core.startup.FeatureHookRegistry.reportEffective(
@@ -137,7 +108,6 @@ object AntiRevokeHook {
         hookStorageMutatorDiagnostics(classLoader)
         hookMessageMutationDiagnostics(classLoader)
         hookWcdbSelfRevokeGuard(classLoader)
-        hookRevokeMenuItemClick(classLoader)
     }
 
     private fun installDexKitHooks(context: Context, classLoader: ClassLoader, modulePath: String?) {
@@ -146,8 +116,11 @@ object AntiRevokeHook {
         runCatching {
             loadDexKitNative(context, modulePath)
             io.github.lovkem1.okk.core.compat.DexKitSupport.withBridge(classLoader) { bridge ->
-                hookDoRevokeByDexKit(bridge, classLoader)
-                hookSendTipByDexKit(bridge, classLoader)
+                // 两个探针各自独立：send-tip 出错不能连带跳过撤回源头拦截与共享消息库登记。
+                runCatching { hookDoRevokeByDexKit(bridge, classLoader) }
+                    .onFailure { xlog("hookDoRevokeByDexKit fail: ${it.javaClass.simpleName}: ${it.message}") }
+                runCatching { hookSendTipByDexKit(bridge, classLoader) }
+                    .onFailure { xlog("hookSendTipByDexKit fail: ${it.javaClass.simpleName}: ${it.message}") }
             }
         }.onFailure {
             xlog("DexKit hook setup failed: ${it.javaClass.simpleName}: ${it.message}")
@@ -215,43 +188,55 @@ object AntiRevokeHook {
     }
 
     private fun hookSourceRevokeMethod(method: Method, label: String) {
-        if (!sourceHookInstalled.compareAndSet(false, true)) return
+        if (!sourceHookAttempted.compareAndSet(false, true)) return
 
         method.isAccessible = true
-        XposedBridge.hookMethod(method, object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                // 无条件标记“自己撤回”：即使未开防撤回，也让 ChatEnhance 底部时间清理命中
-                val talker = param.args.getOrNull(0)?.toString().orEmpty()
-                val serverId = (param.args.getOrNull(1) as? Number)?.toLong() ?: 0L
-                val replaceMsg = param.args.getOrNull(3)?.toString().orEmpty()
-                val self = AntiRevokeLogic.isSelfRevoke(replaceMsg)
-                if (self && serverId > 0L) {
-                    SelfRevokeMessageRegistry.mark(serverId)
-                    xlog("MARKED self revoke source serverId=$serverId (unconditional)")
+        runCatching {
+            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val talker = param.args.getOrNull(0)?.toString().orEmpty()
+                    val serverId = (param.args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                    val replaceMsg = param.args.getOrNull(3)?.toString().orEmpty()
+                    val self = AntiRevokeLogic.isSelfRevoke(replaceMsg)
+                    val options = AppFeatureConfig.load()
+                    val blockingSelf = self && options.antiRevoke && options.keepSelfRevoke
+                    // 只有「真的让撤回通过」时才登记：保留自己撤回后原消息不会变成撤回提示，
+                    // 登记会让 ChatEnhance 误以为它是撤回提示而隐藏底部时间（7 天）。
+                    if (self && serverId > 0L && !blockingSelf) {
+                        SelfRevokeMessageRegistry.mark(serverId)
+                        xlog("MARKED self revoke source serverId=$serverId (pass-through)")
+                    }
+                    if (self) {
+                        val st = Thread.currentThread().stackTrace
+                        xlog("source revoke stack: " + st.take(8).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}" })
+                    }
+                    if (!options.antiRevoke) return
+                    // doRevokeMsg: talker=会话内部号(wxid/群id), serverId=msgSvrId/newmsgid
+                    if (self) {
+                        if (!options.keepSelfRevoke) return
+                        // 保留自己撤回 = 对端撤回 + 本地保留：来源撤回必须放行（撤回指令才会发给服务端），
+                        // 本地那次把原消息改写成撤回提示的写库由 handleMessageValues 拦掉。
+                        xlog("ALLOWED self revoke source (remote revoked, local kept) serverId=$serverId")
+                        return
+                    }
+                    if (options.revokeNotice) {
+                        insertReminderFromCache(
+                            serverId = serverId,
+                            fallbackContent = replaceMsg,
+                            options = options,
+                            sessionTalker = talker
+                        )
+                    }
+                    // 按返回类型给「已拦下」的默认值：非 void 方法直接返回 null 会导致拆箱崩溃。
+                    param.result = blockedResultFor(method.returnType)
+                    xlog("BLOCKED source revoke serverId=$serverId talkerLen=${talker.length} self=$self")
                 }
-                if (self) {
-                    val st = Thread.currentThread().stackTrace
-                    xlog("source revoke stack: " + st.take(8).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}" })
-                }
-                val options = AppFeatureConfig.load()
-                if (!options.antiRevoke) return
-                // doRevokeMsg: talker=会话内部号(wxid/群id), serverId=msgSvrId/newmsgid
-                if (self) {
-                    if (!options.keepSelfRevoke) return
-                }
-                if (options.revokeNotice) {
-                    insertReminderFromCache(
-                        serverId = serverId,
-                        fallbackContent = replaceMsg,
-                        options = options,
-                        sessionTalker = talker
-                    )
-                }
-                param.result = null
-                xlog("BLOCKED source revoke serverId=$serverId talkerLen=${talker.length} self=$self")
-            }
-        })
-        xlog("hooked source revoke via $label")
+            })
+            sourceHookInstalled.set(true)
+            xlog("hooked source revoke via $label")
+        }.onFailure {
+            xlog("hook source revoke fail via $label: ${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     private fun hookSendTipByDexKit(bridge: DexKitBridge, classLoader: ClassLoader) {
@@ -286,9 +271,13 @@ object AntiRevokeHook {
         XposedBridge.hookMethod(method, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val msgInfo = param.args.firstOrNull() ?: return
-                msgInfoStorage = param.thisObject
-                MessageStorageBridge.registerStorage(param.thisObject)
                 cacheMessageObject(msgInfo)
+                // 静态方法 thisObject 为 null：必须先缓存消息对象，再登记 storage，
+                // 否则这里的空指针会中断 after 回调，导致撤回提示静默丢失。
+                param.thisObject?.let {
+                    msgInfoStorage = it
+                    MessageStorageBridge.registerStorage(it)
+                }
                 val t = intField(msgInfo, "field_type")
                 val id = longField(msgInfo, "field_msgId") ?: 0L
                 if (t != null && (t == RECALL_TYPE || t == 34 || t == 1 || t == 49)) {
@@ -389,6 +378,7 @@ object AntiRevokeHook {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         ContactDisplayNames.rememberDb(param.thisObject)
+                        param.thisObject?.let { MessageStorageBridge.registerDb(it) }
                     }
                 })
                 n++
@@ -403,6 +393,8 @@ object AntiRevokeHook {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     // 记下微信 DB，供 rcontact 查备注（conRemark）
                     ContactDisplayNames.rememberDb(param.thisObject)
+                    // 共享消息库兜底入口（语音转发 insertValues 用）；否则 dbInstance 恒为 null
+                    param.thisObject?.let { MessageStorageBridge.registerDb(it) }
                     val table = param.args.firstOrNull { it is String } as? String ?: return
                     val options = AppFeatureConfig.load()
                     if (options.mediaProtect && MediaTableProtectionPolicy.shouldBlock(name, table)) {
@@ -423,7 +415,7 @@ object AntiRevokeHook {
                     val values = param.args.firstOrNull { it is ContentValues } as? ContentValues ?: return
                     if (handleMessageValues(name, values, options)) {
                         // 拦截撤回且不写提示：吞掉本次 DB 更新
-                        param.result = 1
+                        param.result = dbBlockedResult(name)
                     }
                 }
             })
@@ -441,6 +433,26 @@ object AntiRevokeHook {
         values: ContentValues,
         options: AppFeatureOptions = AppFeatureConfig.load()
     ): Boolean {
+        // 我们自己插入「撤回提示」时，这条提示的内容就是「你撤回了一条消息」，
+        // 不能让它被下面的自撤回拦截再挡一次（否则提示永远写不进库）。
+        if (insertingSelfNotice) return false
+        // 8.0.79 自己撤回的本地改写不走 type/content 列，而是把整个 e9 序列化进 lvbuffer 再 update：
+        // 真机诊断是 `DBWRITE update keys=lvbuffer,msgId type=null`。这里按「刚点过撤回的 msgId」精准拦掉，
+        // 从而让撤回指令照常发给服务端（对端撤回生效），本地这一行保持原样。
+        if (options.keepSelfRevoke && selfRevokeGuardActive() && values.containsKey("lvbuffer")) {
+            val writeId = values.longValue("msgId") ?: 0L
+            val clickedId = selfRevokeMsgId
+            if (writeId > 0L && (clickedId <= 0L || writeId == clickedId)) {
+                xlog("BLOCKED self revoke lvbuffer write $methodName msgId=$writeId clicked=$clickedId")
+                // 撤回反馈只用模块既有的统一撤回提示链路（与拦截别人撤回完全相同），
+                // 仍由「撤回提示」开关与提示模板控制，不额外弹任何新提示。
+                if (options.revokeNotice && shouldLogMsg("selfnotice:$writeId")) {
+                    // 不能在 DB 写 hook 里再写库（重入），延后到主线程执行
+                    mainHandler.postDelayed({ appendSelfRecallNotice(writeId, options) }, 300L)
+                }
+                return true
+            }
+        }
         val type = values.getAsInteger("type") ?: return false
         val msgId = values.longValue("msgId") ?: values.longValue("msgSvrId") ?: 0L
         val content = values.getAsString("content").orEmpty()
@@ -451,12 +463,13 @@ object AntiRevokeHook {
         }
 
         if (AntiRevokeLogic.isSelfRevoke(content)) {
-            markSelfRevokeFromValues(values, msgId)
             if (options.keepSelfRevoke) {
                 // 保留自己撤回：直接吞掉这次 DB 更新，原消息保持原样不被替换成撤回提示
                 xlog("BLOCKED self revoke DB update msgId=$msgId (keep original)")
                 return true
             }
+            // 放行撤回时原消息会被改写成撤回提示，才需要登记给 ChatEnhance 清理底部时间
+            markSelfRevokeFromValues(values, msgId)
             xlog("MARKED self revoke DB msgId=$msgId (pass-through)")
             return false
         }
@@ -609,6 +622,40 @@ object AntiRevokeHook {
         }
     }
 
+    /**
+     * 追加「自己撤回」提示：复用统一撤回提示链路 [insertReminderFromCache]
+     * （与拦截别人撤回同一套文案/模板/插入方式），不另造提示。
+     *
+     * `insertReminderFromCache` 会把缓存里的消息对象改写成提示再插入；对「保留原消息」来说
+     * 这会把被保留的那条消息也改写掉，所以在调用前后保存/恢复它的三个字段。
+     */
+    private fun appendSelfRecallNotice(msgId: Long, options: AppFeatureOptions) {
+        if (insertingSelfNotice) return
+        val cached = messageObjectCache[msgId]
+        val oldType = cached?.let { intField(it, "field_type") }
+        val oldContent = cached?.let { stringField(it, "field_content") }
+        val oldCreateTime = cached?.let { longField(it, "field_createTime") }
+        runCatching {
+            insertingSelfNotice = true
+            insertReminderFromCache(
+                serverId = msgId,
+                fallbackContent = "你撤回了一条消息",
+                options = options,
+                sessionTalker = selfRevokeTalker.takeIf { it.isNotBlank() }
+            )
+        }.onFailure {
+            xlog("self revoke notice fail msgId=$msgId: ${it.javaClass.simpleName}: ${it.message}")
+        }.also {
+            // 恢复被保留的那条消息的内存字段，避免界面上它也被改成撤回提示
+            if (cached != null) {
+                oldType?.let { v -> setFieldIfExists(cached, "field_type", v) }
+                oldContent?.let { v -> setFieldIfExists(cached, "field_content", v) }
+                oldCreateTime?.let { v -> setFieldIfExists(cached, "field_createTime", v) }
+            }
+            insertingSelfNotice = false
+        }
+    }
+
     private fun insertReminderFromCache(
         serverId: Long,
         fallbackContent: String,
@@ -617,9 +664,19 @@ object AntiRevokeHook {
     ) {
         if (serverId <= 0 || !options.revokeNotice) return
 
-        val storage = msgInfoStorage ?: return
-        val method = sendTipMethod ?: return
-        val msgInfo = messageObjectCache[serverId] ?: return
+        // 这几条以前都是静默 return，「撤回提示没插进去」线上无法定位，补上原因。
+        val storage = msgInfoStorage ?: run {
+            xlog("notice skip: storage not registered serverId=$serverId")
+            return
+        }
+        val method = sendTipMethod ?: run {
+            xlog("notice skip: sendTipMethod not resolved serverId=$serverId")
+            return
+        }
+        val msgInfo = messageObjectCache[serverId] ?: run {
+            xlog("notice skip: no cached message serverId=$serverId")
+            return
+        }
         val original = resolveOriginal(serverId, serverId, sessionTalker)
         val content = fallbackContent.ifBlank { "recalled a message" }
         val senderWxId = AntiRevokeLogic.resolveSenderWxId(
@@ -645,10 +702,16 @@ object AntiRevokeHook {
             displayName = displayName
         )
         val notice = when (action) {
-            RevokeAction.Ignore -> return
+            RevokeAction.Ignore -> {
+                xlog("notice skip: action ignored serverId=$serverId")
+                return
+            }
             is RevokeAction.KeepRevokeNotice -> action.content
         }
-        if (notice.isBlank()) return
+        if (notice.isBlank()) {
+            xlog("notice skip: blank notice serverId=$serverId")
+            return
+        }
 
         runCatching {
             setFieldIfExists(msgInfo, "field_type", RECALL_TYPE)
@@ -680,8 +743,10 @@ object AntiRevokeHook {
      * 这里直接跟踪 f9 的更新/插入入口，定位本地撤回到底走了哪条路。
      */
     private fun hookStorageMutatorDiagnostics(classLoader: ClassLoader) {
-        val f9 = runCatching { XposedHelpers.findClass("com.tencent.mm.storage.f9", classLoader) }.getOrNull()
-            ?: return
+        val f9 = io.github.lovkem1.okk.core.compat.DexClassNameResolver
+            .resolve(classLoader, "MSG_STORAGE") ?: return
+        val msgInfoName = io.github.lovkem1.okk.core.compat.DexClassNameResolver
+            .resolve(classLoader, "MSG_INFO")?.name ?: return
         val mutators = listOf(
             Triple("ud", longArrayOf(0), Int::class.javaPrimitiveType),
             Triple("td", longArrayOf(0), Int::class.javaPrimitiveType),
@@ -693,12 +758,12 @@ object AntiRevokeHook {
         )
         for ((name, _, _ret) in mutators) {
             f9.declaredMethods.filter { it.name == name }.forEach { m ->
-                if (!m.parameterTypes.any { it.name == "com.tencent.mm.storage.e9" }) return@forEach
+                if (!m.parameterTypes.any { it.name == msgInfoName }) return@forEach
                 runCatching {
                     m.isAccessible = true
                     XposedBridge.hookMethod(m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
-                            val msg = param.args.firstOrNull { it != null && it.javaClass.name == "com.tencent.mm.storage.e9" } ?: return
+                            val msg = param.args.firstOrNull { it != null && it.javaClass.name == msgInfoName } ?: return
                             val t = intField(msg, "field_type") ?: return
                             val content = stringField(msg, "field_content").orEmpty()
                             val looksRecalled = t == RECALL_TYPE ||
@@ -710,7 +775,7 @@ object AntiRevokeHook {
                             xlog("MUT before f9.$name ids=[$ids] type=$t content=${content.take(100)} stack=$top")
                         }
                         override fun afterHookedMethod(param: MethodHookParam) {
-                            val msg = param.args.firstOrNull { it != null && it.javaClass.name == "com.tencent.mm.storage.e9" } ?: return
+                            val msg = param.args.firstOrNull { it != null && it.javaClass.name == msgInfoName } ?: return
                             val t = intField(msg, "field_type") ?: return
                             if (t == RECALL_TYPE) {
                                 xlog("MUT after f9.$name result=${param.result} type=$t content=${stringField(msg, "field_content").orEmpty().take(80)}")
@@ -726,7 +791,8 @@ object AntiRevokeHook {
     /** 诊断自己撤回本地改写的真正入口：消息基类 setter 与 WCDB ContentValues.update */
     private fun hookMessageMutationDiagnostics(classLoader: ClassLoader) {
         runCatching {
-            val msgBase = XposedHelpers.findClass("im.c8", classLoader)
+            val msgBase = io.github.lovkem1.okk.core.compat.DexClassNameResolver
+                .resolve(classLoader, "MSG_INFO") ?: return@runCatching
             runCatching {
                 XposedHelpers.findAndHookMethod(
                     msgBase,
@@ -829,8 +895,10 @@ object AntiRevokeHook {
                                 val cv = param.args.firstOrNull { it is ContentValues } as? ContentValues ?: return
                                 val type = cv.getAsInteger("type")
                                 val content = cv.getAsString("content").orEmpty()
-                                val isRecall = type == RECALL_TYPE || content.contains("你撤回") ||
-                                    content.contains("撤回了一条消息") || content.contains("revoke", true)
+                                // 只认「自己撤回」：以前用「撤回了一条消息 / revoke」泛匹配，会把窗口内
+                                // 对方的撤回提示写入一起吞掉（消息保留但没有提示），语义错位。
+                                val isRecall = content.contains("你撤回") ||
+                                    content.contains("you recalled", ignoreCase = true)
                                 if (table == MESSAGE_TABLE || isRecall) {
                                     xlog("LOCAL write ${m.name} table=$table type=$type msgId=${cv.getAsLong("msgId")} content=${content.take(80)}")
                                 }
@@ -885,7 +953,8 @@ object AntiRevokeHook {
                                     options
                                 )
                             ) {
-                                param.result = 1
+                                // 这些 storage 方法返回类型不统一（int/long/boolean），按类型给替代值
+                                param.result = blockedResultFor(method.returnType)
                             }
                         }
                     })
@@ -994,6 +1063,25 @@ object AntiRevokeHook {
 
     private fun dbBlockedResult(methodName: String): Any {
         return if (methodName == "delete" || methodName.startsWith("update")) 1 else 1L
+    }
+
+    /**
+     * 拦截某个方法时它的替代返回值：void 用 null，基本类型用零值。
+     *
+     * 直接 `param.result = null` 只对 void 安全；libxposed 会把返回值交给原方法调用点，
+     * 非 void（boolean/long/int…）拿到 null 会拆箱 NPE/CCE，把「拦下撤回」变成崩溃。
+     */
+    private fun blockedResultFor(returnType: Class<*>): Any? = when (returnType) {
+        Void.TYPE -> null
+        java.lang.Boolean.TYPE, java.lang.Boolean::class.java -> false
+        java.lang.Long.TYPE, java.lang.Long::class.java -> 0L
+        java.lang.Integer.TYPE, java.lang.Integer::class.java -> 0
+        java.lang.Double.TYPE, java.lang.Double::class.java -> 0.0
+        java.lang.Float.TYPE, java.lang.Float::class.java -> 0f
+        java.lang.Short.TYPE, java.lang.Short::class.java -> 0.toShort()
+        java.lang.Byte.TYPE, java.lang.Byte::class.java -> 0.toByte()
+        java.lang.Character.TYPE, java.lang.Character::class.java -> '\u0000'
+        else -> null
     }
 
     private fun shouldProtectMediaPath(path: String): Boolean {

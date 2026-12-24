@@ -194,6 +194,7 @@ object FloatingQuickEntryHook {
         // 这样设置里打开开关后无需重启即可生效（保存即生效）。
         registerLifecycleGuard(context)
         hookChattingState(classLoader)
+        hookTabSwitch(classLoader)
         // 监听开关变化：开->关 立即隐藏，关->开 刷新缓存并尝试显示
         PublicConfigStore.addListener(KEY) {
             val now = isEnabled(force = true)
@@ -205,9 +206,12 @@ object FloatingQuickEntryHook {
                 hostRef?.get()?.let { act -> showFab(act) }
             }
         }
-        // 监听显示范围变化：切到 Tab 模式时若当前在聊天则隐藏，切到所有页面则显示
+        // 监听显示范围变化：切回「仅首页」时若当前在聊天/非首页必须立即隐藏，
+        // 否则按钮会滞留到当前页面（onActivityResumed 不会为同一次页面停留重新触发）。
         PublicConfigStore.addListener(KEY_SCOPE) {
-            hostRef?.get()?.let { act -> showFab(act) }
+            val allPages = isAllPages()
+            xlog("config changed: scope=${scopeMode()} allPages=$allPages")
+            applyScopeVisibility()
         }
         // 监听图标变化：重建 FAB 以应用新图标
         PublicConfigStore.addListener(KEY_ICON) {
@@ -228,6 +232,122 @@ object FloatingQuickEntryHook {
         }.getOrDefault(false)
         enabledAt = now
         return enabledCached
+    }
+
+    /** 当前挂了窗口焦点监听的 decorView（下拉小程序面板等浮层会夺走窗口焦点）。 */
+    private var focusGuardView: WeakReference<View>? = null
+
+    /** 首页下拉出的小程序面板不一定夺走窗口焦点，再按 View 类名兜底识别一次。 */
+    private val overlayClassHints = arrayOf("appbrand", "miniprogram", "pulldown", "recentpanel")
+    private val overlayLogged = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun hasBlockingOverlay(activity: Activity): Boolean {
+        val decor = runCatching { activity.window?.decorView as? ViewGroup }.getOrNull() ?: return false
+        var visited = 0
+        fun walk(v: View, depth: Int): Boolean {
+            if (visited++ > 2000 || depth > 30) return false
+            if (v.visibility == View.VISIBLE && v.isShown &&
+                v.height > 0 && v.width > 0 && v.alpha > 0.05f
+            ) {
+                val n = v.javaClass.name.lowercase()
+                if (overlayClassHints.any { n.contains(it) }) {
+                    // 只有真正占据可观区域的浮层才算（预加载但隐藏/0 高度的同族 View 不算）
+                    val minHeight = (activity.resources.displayMetrics.heightPixels * 0.12f).toInt()
+                    if (v.height >= minHeight) {
+                        if (overlayLogged.add(v.javaClass.name)) {
+                            xlog("overlay detected: ${v.javaClass.name} ${v.width}x${v.height}")
+                        }
+                        return true
+                    }
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    if (walk(v.getChildAt(i), depth + 1)) return true
+                }
+            }
+            return false
+        }
+        return walk(decor, 0)
+    }
+
+    /** 下拉小程序面板 / 其它浮层出现时窗口失焦，用它立即收起悬浮按钮，回来再恢复。 */
+    private fun ensureWindowFocusGuard(activity: Activity) {
+        val decor = runCatching { activity.window?.decorView }.getOrNull() ?: return
+        if (focusGuardView?.get() === decor) return
+        runCatching {
+            decor.viewTreeObserver.addOnWindowFocusChangeListener { hasFocus ->
+                if (hasFocus) {
+                    applyScopeVisibility()
+                } else {
+                    invalidateShowToken()
+                    hideFab(immediate = true)
+                }
+            }
+            focusGuardView = WeakReference(decor)
+            xlog("window focus guard registered")
+        }.onFailure { xlog("window focus guard fail: ${it.message}") }
+    }
+
+    /**
+     * 监听底部 Tab 切换，实时同步悬浮按钮可见性。
+     *
+     * 「仅首页」模式下只允许在「微信」Tab（index 0）显示；通讯录/发现/我 切过去应立即隐藏。
+     * 之前 currentTab 从未被更新（恒 0），且隐藏只发生在 Activity resume，
+     * 所以切 Tab 后按钮会一直留着，健康守护还会每 2 秒把它「救回来」。
+     */
+    private fun hookTabSwitch(classLoader: ClassLoader) {
+        runCatching {
+            val mainClazz = XposedHelpers.findClass(MAIN_TAB_UI, classLoader)
+            val adapterClazz = runCatching {
+                XposedHelpers.findClass("$MAIN_TAB_UI\$TabsAdapter", classLoader)
+            }.getOrNull() ?: mainClazz.declaredClasses.firstOrNull {
+                it.simpleName.contains("TabsAdapter", ignoreCase = true)
+            } ?: return@runCatching
+
+            adapterClazz.declaredMethods
+                .filter { it.name == "onPageSelected" && it.parameterTypes.size == 1 }
+                .forEach { m ->
+                    runCatching {
+                        m.isAccessible = true
+                        XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                val index = (param.args.getOrNull(0) as? Number)?.toInt() ?: return
+                                if (index == currentTab) return
+                                currentTab = index
+                                applyScopeVisibility()
+                            }
+                        })
+                    }
+                }
+            xlog("hooked tab switch visibility")
+        }.onFailure { xlog("hook tab switch fail: ${it.message}") }
+    }
+
+    /** 按「显示范围 + 当前页面 + 是否在聊天」立即同步悬浮按钮，不做延迟。 */
+    private fun applyScopeVisibility() {
+        val act = hostRef?.get() ?: return
+        if (act.isFinishing) return
+        if (!isEnabled()) {
+            invalidateShowToken()
+            hideFab(immediate = true)
+            return
+        }
+        if (isAllPages()) {
+            showFab(act)
+            return
+        }
+        val isHome = act.javaClass.name.contains("LauncherUI") ||
+            act.javaClass.name.contains("MainTabUI")
+        val chatting = isChattingOpen || runCatching {
+            ThemeWallpaperController.isChattingForeground(act)
+        }.getOrDefault(false)
+        if (!isHome || chatting || currentTab != 0) {
+            invalidateShowToken()
+            hideFab(immediate = true)
+        } else {
+            showFab(act)
+        }
     }
 
     private fun hookChattingState(classLoader: ClassLoader) {
@@ -307,6 +427,7 @@ object FloatingQuickEntryHook {
                         currentResumedName.contains("MainTabUI")
                     if (isHome) {
                         hostRef = WeakReference(activity)
+                        ensureWindowFocusGuard(activity)
                         onLauncherTick(activity)
                     } else if (isAllPages()) {
                         // 所有页面模式：非首页 activity 也显示悬浮按钮（挂到该 activity）
@@ -337,6 +458,7 @@ object FloatingQuickEntryHook {
 
     private fun onLauncherTick(activity: Activity) {
         if (activity.isFinishing) return
+        ensureWindowFocusGuard(activity)
         if (!isEnabled()) {
             invalidateShowToken()
             hideFab(immediate = true)
@@ -345,6 +467,13 @@ object FloatingQuickEntryHook {
         if (isAllPages()) {
             // 所有页面模式：不探测聊天，直接显示（挂在当前 activity）
             showFab(activity)
+            return
+        }
+        // 仅首页模式：只在「微信」Tab（index 0）显示；通讯录/发现/我 一律隐藏，
+        // 且不等待延迟探测 —— 切 Tab 时由 hookTabSwitch 立即同步，这里只做兜底。
+        if (currentTab != 0) {
+            invalidateShowToken()
+            hideFab(immediate = true)
             return
         }
         // 先探测再决定显示：避免进聊天后 350ms 延迟 show 把按钮画回来
@@ -542,8 +671,8 @@ object FloatingQuickEntryHook {
                 !resumed.contains("LauncherUI") &&
                 !resumed.contains("MainTabUI")
             ) return
-            // 悬浮按钮仅在 4 个主 Tab（微信/通讯录/发现/我，index 0-3）显示
-            if (currentTab < 0 || currentTab > 3) return
+            // 「仅首页」= 只在「微信」Tab（index 0）显示；通讯录/发现/我 不显示
+            if (currentTab != 0) return
             // 实时再确认一次聊天前台，避免延迟 token 漏检
             val chattingNow = runCatching {
                 ThemeWallpaperController.isChattingForeground(activity)
@@ -664,6 +793,8 @@ object FloatingQuickEntryHook {
                 mainHandler.postDelayed(this, 3000L)
                 return
             }
+            // install 可能晚于首页首次 resume，这里兜底补挂窗口焦点监听
+            ensureWindowFocusGuard(act)
             // 关键修复：8.0.76 聊天是 LauncherUI 内 fragment，进/出聊天都不触发 onActivityResumed，
             // 导致 isChattingOpen 在退出聊天后卡 true 永不重置 → 按钮永不恢复。
             // 这里每 2 秒实时探测聊天前台并同步 isChattingOpen，退出聊天后能正确识别回到首页。
@@ -673,18 +804,31 @@ object FloatingQuickEntryHook {
                 runCatching { ThemeWallpaperController.isChattingForeground(act) }.getOrDefault(false)
             }
             isChattingOpen = chattingNow
+            // 「仅首页」模式下还要求真正的顶层页面就是 LauncherUI：
+            // 小程序面板/其它 Activity 盖在首页上时不应继续显示按钮。
+            val topName = runCatching {
+                io.github.lovkem1.okk.core.hooks.plugins.ActivityUtils
+                    .getTopMostActivity(false)?.javaClass?.name.orEmpty()
+            }.getOrDefault("")
+            val launcherTop = topName.isEmpty() ||
+                topName.contains("LauncherUI") || topName.contains("MainTabUI")
             val shouldShow = if (isAllPages()) {
                 true
             } else {
                 val resumed = currentResumedName
                 (resumed.contains("LauncherUI") || resumed.contains("MainTabUI")) &&
-                    !chattingNow && currentTab in 0..3
+                    !chattingNow && currentTab == 0 && launcherTop &&
+                    !hasBlockingOverlay(act)
             }
             val btnAlive = fabBtn?.let { it.isAttachedToWindow && it.visibility == View.VISIBLE } == true
             if (shouldShow && !btnAlive) {
                 xlog("fab health: lost, re-show")
                 // showFab 内部有完整守卫（开关/聊天/Tab/前台），误触发也会被拦下，安全
                 showFab(act)
+            } else if (!shouldShow && btnAlive) {
+                // 切 Tab / 聊天 / 小程序面板：健康守护也要能把它收回去，否则会滞留
+                invalidateShowToken()
+                hideFab(immediate = true)
             }
             mainHandler.postDelayed(this, 2000L)
         }

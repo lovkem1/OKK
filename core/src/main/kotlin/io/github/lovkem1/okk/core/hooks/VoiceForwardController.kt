@@ -67,7 +67,7 @@ object VoiceForwardController {
         )
     }
 
-    /** 会话内 / 收藏语音统一走：读数据 → 复制 → 构造并写入新消息。 */
+    /** 会话内 / 收藏语音统一走：读数据 → 交给微信原生语音发送链路发给目标会话。 */
     fun forward(
         context: Context,
         classLoader: ClassLoader,
@@ -81,86 +81,16 @@ object VoiceForwardController {
             return Result(false, "语音文件已失效（大小为 ${src.length()}）")
         }
 
-        // 复制：优先写到微信按新短名计算出的语音路径；失败则复用原语音文件，绝不中断转发
-        val newShort = "amr_" + System.currentTimeMillis().toString(16) +
-            (System.nanoTime() % 0xFFFFL).toString(16).padStart(4, '0')
-        val expected = expectedVoicePath(classLoader, newShort)
-        val dest = expected ?: if (data.shortName.isNotBlank()) {
-            File(src.parentFile, "msg_$newShort.amr")
-        } else {
-            return Result(false, "无法定位微信语音目录，复制失败")
-        }
-        val copied = runCatching {
-            dest.parentFile?.mkdirs()
-            src.inputStream().use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
-            dest.isFile && dest.length() >= MIN_FILE_SIZE
-        }.getOrDefault(false)
-        if (!copied && data.shortName.isBlank()) {
-            return Result(false, "语音文件复制失败")
-        }
-        val usedShort = if (copied) newShort else data.shortName
-        if (!copied) {
-            xlog("copy failed, reuse original voice file=${src.name}")
-        }
-
-        val self = selfWxId(classLoader).ifBlank { "weixin" }
+        // 交给微信自己的「录音完成 → 发送」链路：短名由微信按目标会话生成，文件拷到微信
+        // 算出的 voice2 路径，再由语音服务派发上传。模块不再手写消息行（见 VoiceNativeSender）。
         val durationMs = data.durationMs.coerceAtLeast(1000L).coerceAtMost(60_000L)
-        val content = "$self:$durationMs:0"
-        val createTime = System.currentTimeMillis() / 1000L
-        MessageStorageBridge.ensureReady(classLoader)
-        xlog("forward start ready=${MessageStorageBridge.ready()} target=$target " +
-            "short=$usedShort dur=${durationMs}ms favorite=${data.fromFavorite}")
+        xlog("forward start target=$target src=${src.name}/${src.length()}B dur=${durationMs}ms " +
+            "short=${data.shortName} favorite=${data.fromFavorite}")
+        val outcome = VoiceNativeSender.send(context, classLoader, target, src, durationMs)
+        xlog("forward done ok=${outcome.ok} reason=${outcome.reason} target=$target " +
+            "short=${outcome.shortName.ifBlank { data.shortName }} dur=${durationMs}ms")
+        return Result(outcome.ok, if (outcome.ok) "已发送语音" else outcome.reason)
 
-        // 1) 构造 e9 并交给微信自己的消息插入入口（内部 doNotify → 列表重新 bind → 气泡样式重新应用）
-        val msg = MessageStorageBridge.newMessage(classLoader, target)
-        if (msg != null) {
-            val fields = mapOf<String, Any?>(
-                "field_talker" to target,
-                "field_content" to content,
-                "field_imgPath" to usedShort,
-                "field_type" to VOICE_TYPE,
-                "field_isSend" to 1,
-                "field_status" to 3,
-                "field_createTime" to createTime,
-                "field_msgId" to 0L,
-                "field_msgSvrId" to 0L,
-                "field_msgSeq" to 0L,
-                "field_talkerId" to 0,
-                "field_flag" to 0,
-                "field_fromUsername" to self,
-                "field_toUsername" to target,
-                "field_reserved" to "",
-                "field_lvbuffer" to null
-            )
-            fields.forEach { (k, v) -> MessageStorageBridge.setField(msg, k, v) }
-            val inserted = MessageStorageBridge.insert(msg)
-            if (inserted != null && inserted > 0L) {
-                xlog("voice message inserted id=$inserted talkerLen=${target.length} short=$usedShort dur=${durationMs}ms favorite=${data.fromFavorite} copied=$copied")
-                return Result(true, "已写入语音消息")
-            }
-        }
-
-        // 2) DB 层兜底
-        val cv = ContentValues().apply {
-            put("talker", target)
-            put("content", content)
-            put("imgPath", usedShort)
-            put("type", VOICE_TYPE)
-            put("isSend", 1)
-            put("status", 3)
-            put("createTime", createTime)
-            put("msgSvrId", 0L)
-            put("msgSeq", 0L)
-            put("talkerId", 0)
-            put("flag", 0)
-        }
-        val inserted = MessageStorageBridge.insertValues(cv)
-        if (inserted != null && inserted >= 0L) {
-            MessageStorageBridge.notifyStorage()
-            xlog("voice message inserted via DB id=$inserted short=$usedShort copied=$copied")
-            return Result(true, "已写入语音消息（DB 兜底）")
-        }
-        return Result(false, "写入新语音消息失败（消息库入口不可用）")
     }
 
     // ── 数据读取 ────────────────────────────────────────────────────────────
@@ -200,6 +130,8 @@ object VoiceForwardController {
         return null
     }
 
+    internal fun findVoice2DirForTest(root: File): File? = findVoice2Dir(root)
+
     private fun findVoice2Dir(root: File): File? {
         if (!root.isDirectory) return null
         if (root.name == "voice2") return root
@@ -236,30 +168,108 @@ object VoiceForwardController {
         return null
     }
 
-    /** 微信按短名计算出的语音完整路径（f71.d1.k → c1 的 String 字段）。 */
-    private fun expectedVoicePath(classLoader: ClassLoader, short: String): File? {
+    /** 微信按短名计算出的语音完整路径（f71.d1 的 static (String)->info，info 的 String 字段含 voice2）。 */
+    internal fun expectedVoicePath(classLoader: ClassLoader, short: String): File? {
         return runCatching {
-            val d1 = classLoader.loadClass("f71.d1")
-            val k = d1.declaredMethods.firstOrNull {
-                it.name == "k" && it.parameterTypes.size == 1 &&
-                    it.parameterTypes[0] == String::class.java
-            } ?: return null
-            k.isAccessible = true
-            val info = k.invoke(null, short) ?: return null
-            var c: Class<*>? = info.javaClass
-            while (c != null && c != Any::class.java) {
-                for (f in c.declaredFields) {
-                    if (f.type != String::class.java) continue
-                    f.isAccessible = true
-                    val v = f.get(info) as? String ?: continue
-                    if (v.contains("voice2") && (v.contains('/') || v.contains('\\'))) {
-                        return@runCatching File(v)
-                    }
+            val d1 = io.github.lovkem1.okk.core.compat.DexClassNameResolver
+                .resolve(classLoader, "VOICE_PATH") ?: return@runCatching null
+            // 混淆名每版都变：候选 = 所有 static (String)->对象 的方法，优先旧锚点名 k
+            val candidates = d1.declaredMethods.filter {
+                java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.returnType != String::class.java &&
+                    it.returnType != Void::class.javaPrimitiveType
+            }.sortedBy { if (it.name == "k") 0 else 1 }
+            for (m in candidates) {
+                m.isAccessible = true
+                val info = runCatching { m.invoke(null, short) }
+                    .onFailure { xlog("expectedVoicePath invoke ${m.name} fail: ${it.message}") }
+                    .getOrNull()
+                if (info == null) {
+                    xlog("expectedVoicePath ${m.name} -> null")
+                    continue
                 }
-                c = c.superclass
+                val hit = extractVoice2Path(info)
+                if (hit != null) return@runCatching hit
+                xlog("expectedVoicePath ${m.name} fields=${dumpFields(info)}")
             }
+            // 某些版本直接返回路径字符串
+            for (m in d1.declaredMethods.filter {
+                java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.returnType == String::class.java
+            }) {
+                m.isAccessible = true
+                val v = runCatching { m.invoke(null, short) as? String }.getOrNull() ?: continue
+                if (v.contains("voice2") && (v.contains('/') || v.contains('\\'))) {
+                    return@runCatching File(v)
+                }
+            }
+            xlog(
+                "expectedVoicePath miss short=$short statics=" +
+                    d1.declaredMethods.filter {
+                        it.parameterTypes.size == 1 && it.parameterTypes[0] == String::class.java &&
+                            java.lang.reflect.Modifier.isStatic(it.modifiers)
+                    }.joinToString { "${it.name}->${it.returnType.simpleName}" }
+            )
             null
         }.getOrNull()
+    }
+
+    private fun extractVoice2Path(info: Any?): File? {
+        var c: Class<*>? = info?.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                f.isAccessible = true
+                val v = runCatching { f.get(info) }.getOrNull()
+                val path = when (v) {
+                    is String -> v
+                    is File -> v.absolutePath
+                    else -> continue
+                }
+                if (path.contains("voice2") || path.endsWith(".amr")) {
+                    return File(path)
+                }
+            }
+            c = c.superclass
+        }
+        // 路径也可能是 c1 的无参 getter 现算的
+        val cls = info?.javaClass ?: return null
+        for (m in cls.declaredMethods.filter {
+            it.parameterTypes.isEmpty() &&
+                !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                (it.returnType == String::class.java || it.returnType == File::class.java)
+        }) {
+            m.isAccessible = true
+            val v = runCatching { m.invoke(info) }.getOrNull()
+            val mpath = when (v) {
+                is String -> v
+                is File -> v.absolutePath
+                else -> continue
+            }
+            if (mpath.contains("voice2") || mpath.endsWith(".amr")) {
+                return File(mpath)
+            }
+        }
+        return null
+    }
+
+    private fun dumpFields(info: Any): String {
+        val sb = StringBuilder()
+        var c: Class<*>? = info.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (f.type != String::class.java && f.type != File::class.java) continue
+                f.isAccessible = true
+                val v = runCatching { f.get(info) }.getOrNull()?.toString().orEmpty()
+                sb.append(f.name).append(':').append(f.type.simpleName).append('=')
+                    .append(v.take(90)).append(' ')
+            }
+            c = c.superclass
+        }
+        return sb.toString()
     }
 
     private fun parseDurationMs(content: String): Long {
@@ -282,15 +292,6 @@ object VoiceForwardController {
         return t.endsWith("@chatroom") || t.endsWith("@im.chatroom") ||
             t.startsWith("wxid_") || t.matches(Regex("[a-zA-Z][\\w@.\\-]{2,80}"))
     }
-
-    private fun selfWxId(cl: ClassLoader): String = runCatching {
-        val y1 = cl.loadClass("l41.y1")
-        val m = y1.declaredMethods.firstOrNull {
-            it.name == "u" && it.parameterTypes.isEmpty() && it.returnType == String::class.java
-        } ?: return ""
-        m.isAccessible = true
-        (m.invoke(null) as? String).orEmpty()
-    }.getOrDefault("")
 
     private fun strGetter(msg: Any, name: String): String = runCatching {
         val m = msg.javaClass.methods.firstOrNull {

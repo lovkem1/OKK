@@ -289,6 +289,26 @@ object AntiRevokeLogic {
         return content.contains("you recalled a message", ignoreCase = true)
     }
 
+    private val revokeMenuTitles = setOf("撤回", "recall", "recall message")
+    private val deleteMenuTitles = setOf("删除", "delete")
+
+    /**
+     * 长按菜单里「撤回」项的标题是否匹配。
+     *
+     * 之前各处都用 `title == "撤回"` 硬比较：中文版可用，但那使「保留自己撤回」的点击拦截
+     * 在英文界面（Play 版随系统语言）静默失效，且没有任何日志。这里统一成大小写不敏感匹配。
+     */
+    fun isRevokeMenuTitle(title: String?): Boolean {
+        val t = title?.trim()?.lowercase().orEmpty()
+        return t.isNotEmpty() && t in revokeMenuTitles
+    }
+
+    /** 长按菜单里「删除」项（Delete）的标题是否匹配；目前只用于日志区分。 */
+    fun isDeleteMenuTitle(title: String?): Boolean {
+        val t = title?.trim()?.lowercase().orEmpty()
+        return t.isNotEmpty() && t in deleteMenuTitles
+    }
+
     fun isChatRoom(id: String): Boolean {
         val t = id.trim()
         return t.endsWith("@chatroom") || t.endsWith("@im.chatroom")

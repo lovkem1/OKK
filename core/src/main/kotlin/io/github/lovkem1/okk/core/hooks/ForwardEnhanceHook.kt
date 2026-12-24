@@ -46,8 +46,11 @@ object ForwardEnhanceHook {
     @Volatile private var activeView: WeakReference<View>? = null
     @Volatile private var activeAt = 0L
     @Volatile private var addingMenu = false
+    /** 宿主 Application Context：forward_enhance 关闭时长按不捕获 activeView，Toast 需要兜底上下文。 */
+    @Volatile private var appContext: Context? = null
     fun install(context: Context, classLoader: ClassLoader, modulePath: String?) {
         if (!installed.compareAndSet(false, true)) return
+        appContext = context.applicationContext ?: context
         xlog("install enabled=${isEnabled()}")
         hookLongPress()
         runCatching { hookLegacyMenu(classLoader) }
@@ -60,6 +63,11 @@ object ForwardEnhanceHook {
             else "入口未命中（微信版本可能变化）"
         )
         xlog("install done create=$menuCreateHooked select=$menuSelectHooked longPress=$longPressHooked")
+        // 共享消息库自检（只跑一次，日志即可定位 setField 失败项，不需要用户点按）
+        runCatching { MessageStorageBridge.selfTest(classLoader) }
+            .onFailure { xlog("msg storage selftest fail: ${it.message}") }
+        runCatching { VoiceNativeSender.selfTest(context, classLoader) }
+            .onFailure { xlog("voice native selftest fail: ${it.message}") }
     }
 
     fun isEnabled(): Boolean =
@@ -72,7 +80,8 @@ object ForwardEnhanceHook {
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     runCatching {
-                        if (!isEnabled()) return
+                        // 不看 forward_enhance：长按捕获的 msgId 还被「保留自己撤回」用来精准拦截
+                        // 本地那次 lvbuffer 写库；转发入口本身仍在 ensureItem 里按开关判断。
                         val view = param.thisObject as? View ?: return
                         if (!inChatting(view)) return
                         val message = resolveMessageFromView(view) ?: return
@@ -267,25 +276,32 @@ object ForwardEnhanceHook {
             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     runCatching {
-                        if (!isEnabled()) return
                         val item = param.args.firstOrNull { it is MenuItem } as? MenuItem ?: return
-                        if (item.itemId != MENU_ID) {
-                            val title = runCatching { item.title?.toString() }.getOrNull().orEmpty()
-                            if (title == "撤回" || title == "删除") {
-                                xlog("menu item clicked title=$title activeMsg=${activeRef?.msgId}")
-                                if (title == "撤回") {
-                                    AntiRevokeHook.onRevokeActionClicked(activeRef?.msgId ?: 0L)
-                                    // 保留自己撤回：本地内存改写发生在写库/网络请求之前，只能从点击入口吞掉
-                                    if (AntiRevokeHook.shouldSwallowSelfRevokeClick()) {
-                                        xlog("SWALLOWED self revoke menu click (chat select)")
-                                        param.setResult(null)
-                                    }
-                                }
-                            }
+                        if (item.itemId == MENU_ID) {
+                            // 模块自己的「转发增强」菜单项：只受 forward_enhance 开关控制
+                            if (!isEnabled()) return
+                            dispatchForward()
+                            param.setResult(null)
                             return
                         }
-                        dispatchForward()
-                        param.setResult(null)
+                        val title = runCatching { item.title?.toString() }.getOrNull()
+                        // 「撤回」拦截只依赖防撤回配置（anti_revoke + anti_revoke_keep_self）。
+                        // 以前整段都在 `if (!isEnabled()) return` 之后，而 forward_enhance 默认关闭，
+                        // 于是「保留自己撤回」在默认配置下完全不生效——这正是自撤回拦不住的根因。
+                        if (AntiRevokeLogic.isRevokeMenuTitle(title)) {
+                            AntiRevokeHook.onRevokeActionClicked(
+                                activeRef?.msgId ?: 0L,
+                                activeRef?.talker.orEmpty()
+                            )
+                            // 不再吞点击：「保留自己撤回」的语义是对端撤回生效、本地保留原消息。
+                            // 撤回请求照常发给服务端，本地那次把原消息改写成撤回提示的写库
+                            // 由 AntiRevokeHook.handleMessageValues 拦掉。
+                            xlog("revoke menu clicked title=$title activeMsg=${activeRef?.msgId}")
+                            return
+                        }
+                        if (AntiRevokeLogic.isDeleteMenuTitle(title)) {
+                            xlog("menu item clicked title=$title activeMsg=${activeRef?.msgId}")
+                        }
                     }
                 }
             })
@@ -335,21 +351,49 @@ object ForwardEnhanceHook {
             val data = runCatching {
                 VoiceForwardController.capture(ctx, activeMsg, ref.talker)
             }.onFailure { xlog("voice capture fail: ${it.message}") }.getOrNull()
-            val result = if (data == null) {
-                VoiceForwardController.Result(false, "未读取到语音数据")
-            } else {
-                runCatching {
-                    VoiceForwardController.forward(ctx, ctx.classLoader, ref.talker, data)
-                }.getOrElse { VoiceForwardController.Result(false, "语音转发异常：${it.message}") }
+            if (data == null) {
+                toast("语音转发失败：未读取到语音数据")
+                xlog("voice forward msgId=${ref.msgId} ok=false reason=no-data")
+                return
             }
-            toast(if (result.ok) result.reason else "语音转发失败：${result.reason}")
-            xlog("voice forward msgId=${ref.msgId} ok=${result.ok} reason=${result.reason} " +
-                "short=${data?.shortName?.takeLast(32)} dur=${data?.durationMs} favorite=${data?.fromFavorite}")
+            // 有选择面板时先让用户选目标会话；面板不可用则回退到「当前会话」的旧行为
+            val activity = ctx as? Activity
+            if (activity != null && ForwardPickerBridge.request(activity) { target ->
+                    doVoiceForward(ctx, ref, data, target)
+                }
+            ) {
+                xlog("voice forward picker opened msgId=${ref.msgId} from=${ref.talker.takeLast(8)}")
+                return
+            }
+            doVoiceForward(ctx, ref, data, ref.talker)
             return
         }
         val started = launchRetransmit(ctx, ref, activeMsg)
         toast(if (started) "已打开转发" else "转发失败，请重试")
         xlog("dispatchForward msgId=${ref.msgId} type=${ref.msgType} started=$started")
+    }
+
+    /** 把语音副本写入指定会话并反馈结果（选择面板与「当前会话」旧路径共用）。 */
+    private fun doVoiceForward(
+        ctx: Context,
+        ref: ForwardEnhanceLogic.ForwardRef,
+        data: VoiceForwardController.VoiceData,
+        target: String
+    ) {
+        val result = runCatching {
+            VoiceForwardController.forward(ctx, ctx.classLoader, target, data)
+        }.getOrElse { VoiceForwardController.Result(false, "语音转发异常：${it.message}") }
+        toast(if (result.ok) result.reason else "语音转发失败：${result.reason}")
+        xlog(
+            "voice forward msgId=${ref.msgId} ok=${result.ok} reason=${result.reason} " +
+                "target=${target.takeLast(10)} short=${data.shortName.takeLast(32)} " +
+                "dur=${data.durationMs} favorite=${data.fromFavorite}"
+        )
+        // 转发到其它会话时把界面带过去：否则用户以为没发出去（该会话的消息列表可能还没刷新）
+        if (result.ok && target != ref.talker) {
+            val opened = runCatching { ChatLauncher.openTalker(target) }.getOrDefault(false)
+            xlog("voice forward open target chat ok=$opened target=${target.takeLast(10)}")
+        }
     }
 
     /**
@@ -510,7 +554,7 @@ object ForwardEnhanceHook {
         runCatching { Toast.makeText(linkedContext(), msg, Toast.LENGTH_SHORT).show() }
     }
 
-    private fun linkedContext(): Context? = activeView?.get()?.context
+    private fun linkedContext(): Context? = activeView?.get()?.context ?: appContext
 
     private fun xlog(msg: String) {
         Log.i(TAG, msg)

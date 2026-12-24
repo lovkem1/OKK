@@ -37,15 +37,15 @@ data class WeChatVersion(
         patch = p.third
     }
 
-    /** 主适配只认 8.0.79；版本信息无法确认（unknown/0）同样不算适配。 */
+    /** 版本信息无法确认（unknown/0）同样不算适配。 */
     val isVersionConfirmed: Boolean
         get() = versionName.isNotBlank() &&
             !versionName.equals("unknown", ignoreCase = true) &&
             versionCode > 0L
 
-    /** 主适配版本：微信 8.0.79（国服 / Play），版本无法确认时返回 false。 */
+    /** 主适配范围来自 [AdaptationConfig]（可配置），版本无法确认时返回 false。 */
     val inPrimaryRange: Boolean
-        get() = isVersionConfirmed && major == 8 && minor == 0 && patch == PRIMARY_PATCH
+        get() = isVersionConfirmed && AdaptationConfig.default().isPrimary(major, minor, patch)
 
     /** 设置页口径：主适配时在版本后标注「（适配）」，其余及版本无法确认一律「暂未适配」。 */
     val supportLabel: String
@@ -55,10 +55,8 @@ data class WeChatVersion(
         "$versionName ($versionCode) ${channel.name} · $supportLabel"
 
     companion object {
-        const val PRIMARY_PATCH = 79
-        const val MIN_PATCH = PRIMARY_PATCH
-        const val MAX_PATCH = PRIMARY_PATCH
-        const val PRIMARY_RANGE_LABEL = "微信 8.0.79（国服 / Play）"
+        /** 主适配版本文案由 [AdaptationConfig] 动态生成，新增版本不需要改代码。 */
+        val PRIMARY_RANGE_LABEL: String get() = AdaptationConfig.default().primaryLabel()
         const val NOT_ADAPTED_LABEL = "暂未适配"
 
         private const val TAG = "OKK-WxVer"
@@ -79,6 +77,7 @@ data class WeChatVersion(
         }
 
         fun resolve(context: Context): WeChatVersion {
+            AdaptationConfig.load(context)
             cached?.let { c ->
                 // 后台 dex 扫描完成后会回写 cached；若这里已是确定渠道直接返回
                 if (c.channel != Channel.UNKNOWN) return c
@@ -149,13 +148,8 @@ data class WeChatVersion(
                 return Channel.PLAY
             }
 
-            // 2) 精确映射表：已知国服 / Play 的 versionCode（尾数不规律，必须精确匹配）
-            when (code) {
-                // 国服
-                3060L, 3100L, 3120L, 3140L, 3141L, 3220L -> return Channel.CN
-                // Google Play
-                3022L, 3083L, 3084L -> return Channel.PLAY
-            }
+            // 2) 精确映射表：由可配置适配规则提供（尾数不规律，必须精确匹配）
+            AdaptationConfig.default().channelForCode(code)?.let { return it }
 
             // 3) 兜底：运行时扫描微信 APK 的 classes.dex 是否含 Google Play 计费特征
             //    （com.android.billingclient / com.android.vending.billing 仅在 Play 版存在）
@@ -196,9 +190,10 @@ data class WeChatVersion(
                                 val buf = ByteArray(size.toInt())
                                 zf.getInputStream(entry).read(buf)
                                 val s = String(buf, Charsets.ISO_8859_1)
-                                if (s.contains("com/android/billingclient") ||
-                                    s.contains("com/android/vending/billing")
-                                ) { found = true; break }
+                                if (AdaptationConfig.default().isPlayDexMarker(s)) {
+                                    found = true
+                                    break
+                                }
                             }
                             if (found) Channel.PLAY else Channel.CN
                         }

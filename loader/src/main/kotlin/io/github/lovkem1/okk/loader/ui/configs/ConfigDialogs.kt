@@ -536,7 +536,7 @@ fun AntiRevokeConfigDialog(onDismiss: () -> Unit) {
 
         ConfigSwitch(
             title = "保留自己撤回",
-            summary = "自己撤回的消息也保持原样保留",
+            summary = "自己撤回照常生效（对端会看到撤回），本地保留原消息",
             key = "anti_revoke_keep_self",
             default = false
         )

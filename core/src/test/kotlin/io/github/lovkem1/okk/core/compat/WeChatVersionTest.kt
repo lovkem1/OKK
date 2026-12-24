@@ -15,10 +15,13 @@ class WeChatVersionTest {
     }
 
     @Test
-    fun primaryRange_only_79() {
-        val v = WeChatVersion("8.0.79", 3200L, WeChatVersion.Channel.CN)
-        assertTrue(v.inPrimaryRange)
-        assertEquals("8.0.79（适配）", v.supportLabel)
+    fun primaryRange_includes_79_and_81() {
+        val v79 = WeChatVersion("8.0.79", 3200L, WeChatVersion.Channel.CN)
+        assertTrue(v79.inPrimaryRange)
+        assertEquals("8.0.79（适配）", v79.supportLabel)
+        val v81 = WeChatVersion("8.0.81", 3240L, WeChatVersion.Channel.CN)
+        assertTrue(v81.inPrimaryRange)
+        assertEquals("8.0.81（适配）", v81.supportLabel)
         for (p in 69..78) {
             val other = WeChatVersion("8.0.$p", 3000L + p, WeChatVersion.Channel.CN)
             assertFalse("8.0.$p should not be primary", other.inPrimaryRange)
@@ -29,8 +32,9 @@ class WeChatVersionTest {
     @Test
     fun primaryRange_excludes_outside() {
         assertFalse(WeChatVersion("8.0.60", 1, WeChatVersion.Channel.CN).inPrimaryRange)
-        assertFalse(WeChatVersion("8.0.81", 1, WeChatVersion.Channel.CN).inPrimaryRange)
         assertFalse(WeChatVersion("7.0.22", 1, WeChatVersion.Channel.CN).inPrimaryRange)
+        assertFalse(WeChatVersion("unknown", 0, WeChatVersion.Channel.UNKNOWN).inPrimaryRange)
+        assertEquals("暂未适配", WeChatVersion("unknown", 0, WeChatVersion.Channel.UNKNOWN).supportLabel)
     }
 
     @Test

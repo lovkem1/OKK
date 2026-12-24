@@ -103,6 +103,10 @@ object FeatureInstallGateway {
         HomeDrawerBridge.openSettings = { act ->
             OKKSettingsDialog.show(act)
         }
+        // 转发目标选择面板（core 不依赖 loader，走桥接；未注入时 core 回退到当前会话）
+        io.github.lovkem1.okk.core.hooks.ForwardPickerBridge.showPicker = { act, onPicked ->
+            io.github.lovkem1.okk.loader.ui.ForwardPickerDialog.show(act, onPicked)
+        }
 
         installIfOk("HideHomeDivider") {
             HideHomeDividerHook.install(ctx, cl, mp)

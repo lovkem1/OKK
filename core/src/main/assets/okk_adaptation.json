@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "primaryVersions": ["8.0.79", "8.0.81"],
+  "versionCodeChannels": {
+    "3022": "PLAY",
+    "3083": "PLAY",
+    "3084": "PLAY",
+    "3060": "CN",
+    "3100": "CN",
+    "3120": "CN",
+    "3140": "CN",
+    "3141": "CN",
+    "3200": "CN",
+    "3220": "CN",
+    "3240": "CN"
+  },
+  "playDexMarkers": [
+    "com/android/billingclient",
+    "com/android/vending/billing"
+  ],
+  "storageHolders": [
+    "com.tencent.mm.kernel.a",
+    "com.tencent.mm.kernel.b",
+    "com.tencent.mm.model.c",
+    "com.tencent.mm.model.bg",
+    "com.tencent.mm.plugin.messenger.foundation.a1"
+  ],
+  "classRules": {
+    "LAUNCHER_UI": {
+      "strings": ["MicroMsg.LauncherUI"],
+      "hints": ["com.tencent.mm.ui.LauncherUI"]
+    },
+    "MAIN_SETTINGS_UI": {
+      "strings": ["MicroMsg.SettingDataSource", "SettingGroup_Main_PersonalInfo"],
+      "hints": [
+        "com.tencent.mm.plugin.setting.ui.setting_new.MainSettingsUI",
+        "com.tencent.mm.plugin.setting.ui.setting.SettingsUI"
+      ]
+    },
+    "LEGACY_SETTINGS_UI": {
+      "hints": ["com.tencent.mm.plugin.setting.ui.setting.SettingsUI"]
+    },
+    "SETTING_GROUP_PERSONAL": {
+      "strings": ["SettingGroup_Main_PersonalInfo"],
+      "hints": ["com.tencent.mm.plugin.setting.ui.setting_new.settings.SettingGroupPersonalInfo"]
+    },
+    "CONTACT_INFO_UI": {
+      "strings": ["MicroMsg.ContactInfoUI"],
+      "hints": ["com.tencent.mm.plugin.profile.ui.ContactInfoUI"]
+    },
+    "CHAT_FOOTER": {
+      "strings": ["MicroMsg.ChatFooter"],
+      "hints": ["com.tencent.mm.pluginsdk.ui.chat.ChatFooter"]
+    },
+    "MM_NEAT_TEXT": {
+      "strings": ["MicroMsg.MMNeat7extView", "MicroMsg.MMNeatTextView"],
+      "hints": [
+        "com.tencent.mm.ui.widget.MMNeat7extView",
+        "com.tencent.mm.ui.widget.MMNeatTextView"
+      ]
+    },
+    "X2C_TEXT": {
+      "hints": ["com.tencent.mm.view.x2c.X2CTextView"]
+    },
+    "BOTTOM_TAB_VIEW": {
+      "strings": ["MicroMsg.LauncherUITabView", "MicroMsg.LauncherUIBottomTabView"],
+      "hints": ["com.tencent.mm.ui.LauncherUIBottomTabView"]
+    },
+    "MAIN_TAB_UI": {
+      "strings": ["MicroMsg.LauncherUI.MainTabUI", "MicroMsg.MainUI"],
+      "hints": ["com.tencent.mm.ui.MainTabUI"]
+    },
+    "TINKER_INTERNALS": {
+      "strings": ["Tinker.TinkerInternals"],
+      "hints": ["com.tencent.tinker.loader.shareutil.ShareTinkerInternals"]
+    },
+    "EXT_DEVICE_LOGIN_UI": {
+      "hints": [
+        "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI",
+        "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI2"
+      ]
+    },
+    "VOIP_MGR": {
+      "strings": ["MicroMsg.Voip"],
+      "hints": ["com.tencent.mm.plugin.voip.model.VoipMgr"]
+    },
+    "SNS_AUTO_PLAY": {
+      "strings": ["checkAutoPlay", "SnsAutoPlayUtil"],
+      "hints": [
+        "com.tencent.mm.plugin.sns.util.SnsAutoPlayUtil",
+        "com.tencent.mm.plugin.sns.ui.improve.util.ImproveAutoPlayManager"
+      ]
+    },
+    "SIGNALLING_COMPONENT": {
+      "strings": ["MicroMsg.SignallingComponent"],
+      "hints": ["com.tencent.mm.ui.chatting.component.SignallingComponent"]
+    },
+    "MM_TYPING_SEND": {
+      "strings": ["MicroMsg.MMTypingSend", "MicroMsg.SignallingComponent"],
+      "hints": []
+    },
+    "DO_REVOKE": {
+      "strings": ["doRevokeMsg xmlSrvMsgId=%d talker=%s isGet=%s"],
+      "hints": ["l41.t", "o61.u"]
+    },
+    "REVOKE_SOURCE": {
+      "strings": ["doRevokeMsg xmlSrvMsgId="],
+      "hints": ["l41.t", "o61.u"]
+    },
+    "MSG_STORAGE": {
+      "strings": ["MicroMsg.MsgInfoStorage"],
+      "hints": ["com.tencent.mm.storage.f9", "com.tencent.mm.storage.j9"],
+      "strictHints": true
+    },
+    "MSG_INFO": {
+      "hints": ["com.tencent.mm.storage.e9", "im.c8"],
+      "requireFields": ["field_msgId", "field_type", "field_content", "field_imgPath"]
+    },
+    "VOICE_PATH": {
+      "strings": ["voice2/"],
+      "hints": ["f71.d1", "m22.j", "w42.w0", "fw.p0"],
+      "strictHints": true
+    }
+  }
+}

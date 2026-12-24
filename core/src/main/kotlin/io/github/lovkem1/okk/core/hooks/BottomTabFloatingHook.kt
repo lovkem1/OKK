@@ -104,7 +104,40 @@ object BottomTabFloatingHook {
         PublicConfigStore.addListener("bottom_tab_title_contacts", refresh)
         PublicConfigStore.addListener("bottom_tab_title_discover", refresh)
         PublicConfigStore.addListener("bottom_tab_title_me", refresh)
+        // 冷启动竞态：MainTabUI 可能在本 Hook 装好之前就创建完，d() 的 after 回调永不触发，
+        // 表现为「主界面看不到悬浮底栏，杀掉后台重进才有」。这里补几次「找回已存在实例」。
+        for (delay in longArrayOf(800L, 2000L, 4000L)) {
+            mainHandler.postDelayed({ recoverMainTabUiIfMissed() }, delay)
+        }
         xlog("ready")
+    }
+
+    /** 装晚了的兜底：从当前 LauncherUI 的字段里找回已创建的 MainTabUI 实例并注入。 */
+    private fun recoverMainTabUiIfMissed() {
+        if (mainTabUiRef?.get() != null) return
+        runCatching {
+            val act = io.github.lovkem1.okk.core.hooks.plugins.ActivityUtils.getTopMostActivity(false)
+                as? Activity ?: return
+            if (!act.javaClass.name.contains("LauncherUI")) return
+            val inst = findFieldOfType(act, MAIN_TAB_UI) ?: return
+            xlog("recover MainTabUI after late install (${act.javaClass.simpleName})")
+            tryInject(inst)
+        }
+    }
+
+    private fun findFieldOfType(target: Any, typeName: String): Any? {
+        var clazz: Class<*>? = target.javaClass
+        while (clazz != null) {
+            for (f in clazz.declaredFields) {
+                if (f.type.name != typeName) continue
+                runCatching {
+                    f.isAccessible = true
+                    return f.get(target)
+                }
+            }
+            clazz = clazz.superclass
+        }
+        return null
     }
 
     private fun onBottomTabConfigChanged() {
@@ -176,6 +209,7 @@ object BottomTabFloatingHook {
                         }
                         if (!cn.contains("LauncherUI") && !cn.contains("MainTabUI")) return
                         if (!hideBarEnabled()) return
+                        registerWindowFocusGuard(activity)
                         for (delay in longArrayOf(150L, 500L, 1500L)) {
                             mainHandler.postDelayed({ ensureBarAttached(activity) }, delay)
                         }
@@ -191,8 +225,30 @@ object BottomTabFloatingHook {
         }
     }
 
+    /** 下拉小程序面板等浮层会夺走窗口焦点：失焦时收起悬浮底栏，回焦后重新挂上。 */
+    @Volatile private var focusGuardView: WeakReference<android.view.View>? = null
+
+    private fun registerWindowFocusGuard(activity: Activity) {
+        val decor = runCatching { activity.window?.decorView }.getOrNull() ?: return
+        if (focusGuardView?.get() === decor) return
+        runCatching {
+            decor.viewTreeObserver.addOnWindowFocusChangeListener { hasFocus ->
+                if (hasFocus) {
+                    if (hideBarEnabled()) {
+                        mainHandler.postDelayed({ ensureBarAttached(activity) }, 120L)
+                    }
+                } else {
+                    runCatching { floatingBar?.hideBar(animated = false) }
+                }
+            }
+            focusGuardView = WeakReference(decor)
+            xlog("window focus guard registered")
+        }.onFailure { xlog("window focus guard fail: ${it.message}") }
+    }
+
     private fun ensureBarAttached(activity: Activity) {
         if (activity.isFinishing || !hideBarEnabled()) return
+        registerWindowFocusGuard(activity)
         // 拦截小程序前台时的延迟回调（150/500/1500ms），避免底栏被重新 bringToFront 显示
         val top = io.github.lovkem1.okk.core.hooks.plugins.ActivityUtils.getTopMostActivity(false)
         if (top != null && isMiniProgramActivity(top)) return
