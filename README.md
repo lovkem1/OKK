@@ -2,13 +2,24 @@
 
 Lokk（原 OKK）是一个运行在微信里的 Android 模块。你可以给重要会话单独设置提醒，把聊天里的图片和表情包带到朋友圈编辑页，也可以按自己的习惯整理会话、调整底栏和壁纸。
 
-**当前版本 1.2.93（49）** · [下载 APK](https://github.com/Xposed-Modules-Repo/io.github.lovkem1.okk/releases/download/49-1.2.93/Lokk-1.2.93.apk) · [更新日志与校验值](https://github.com/Xposed-Modules-Repo/io.github.lovkem1.okk/releases/tag/49-1.2.93)
+**当前版本 1.2.94（51）** · [下载 APK](https://github.com/Xposed-Modules-Repo/io.github.lovkem1.okk/releases/download/51-1.2.94/Lokk-1.2.94.apk) · [更新日志与校验值](https://github.com/Xposed-Modules-Repo/io.github.lovkem1.okk/releases/tag/51-1.2.94)
 
 ## 安装与入口
 
-1. 准备 Android 8.0 或更高版本，以及支持 **libxposed API 102** 的框架。主适配微信 **8.0.79 / 8.0.81**，各项功能的可用情况可在 Lokk 的「适配状态」中查看。
+1. 准备 Android 8.0 或更高版本，以及支持 **libxposed API 102** 的框架。各项功能的可用情况可在 Lokk 的「适配状态」中查看。
 2. 安装 APK，在框架管理器中启用 **Lokk**，作用域勾选 **微信**（`com.tencent.mm`）。使用相同签名和包名 `io.github.lovkem1.okk` 的旧版可直接覆盖升级。若仍使用旧包名 `com.OKK.yes`，请先卸载旧模块。
 3. 完全退出并重新打开微信，点首页右上角 **「＋」→「Lokk」**。也可以从 **「我」→「设置」** 右上角进入。关闭「微信设置右上角」后，首页加号菜单仍可用。
+
+## 微信版本
+
+| 渠道 | 已核对安装包中的类名和方法签名 |
+| --- | --- |
+| 国内版 | 8.0.79（3200）、8.0.80（3220）、8.0.81（3240） |
+| Google Play | 8.0.79（3183）、8.0.80（3204） |
+
+**Play 8.0.81 暂未取得实包。** 遇到该版本或其他未收录的构建时，Lokk 会先检测功能入口，再自动尝试类名兜底。实际可用情况以手机上的检测结果和操作为准。
+
+打开「设置 → 关于 → 适配状态」查看本次检测结果。直接匹配成功的功能显示 **正常适配**。确实需要备用类名才能找到入口的功能会列在 **类名兜底** 下。部分适配、加载异常和待复检的项目会单独标明。需要重新检测时，打开「日志 → 重新检查」。
 
 ## 聊天与转发
 
